@@ -1,0 +1,191 @@
+#!/bin/bash
+# Run the real Omarchy shell and plugin manager on a headless Sway seat.
+# No home mount, regular display, agent, system bus, network or input device.
+set -euo pipefail
+umask 077
+ulimit -c 0
+if [[ $0 != /fixture/check ]]; then
+  cd "$(dirname "$0")/.."
+  [[ $EUID != 0 ]] || { echo 'Run unprivileged.' >&2; exit 2; }
+  size=${1:-1280x720}
+  server=()
+  shell_root=()
+  if [[ -n ${TVREMOTE_TEST_SHELL:-} ]]; then
+    root=$(realpath -e "$TVREMOTE_TEST_SHELL")
+    [[ -f $root/shell/shell.qml && -x $root/bin/omarchy-shell && -f $root/config/omarchy/shell.json ]]
+    for dir in shell bin config; do shell_root+=(--ro-bind "$root/$dir" "/usr/share/omarchy/$dir"); done
+    shell_root+=(--setenv DIRECT_INSTALL 1)
+  fi
+  if [[ $size == --pair || $size == --pair-desktop ]]; then
+    if [[ $size == --pair ]]; then size=375x667; else size=1280x720; fi
+    [[ -x build/host/native-session && -x /usr/bin/sshd ]] || { echo 'Run ./build-native host and install OpenSSH first.' >&2; exit 2; }
+    if grep -aFq /dev/uinput build/host/native-session; then exit 2; fi
+    server=(--ro-bind /usr/bin/ssh /fixture/ssh --ro-bind "$PWD/build/host/native-session" /fixture/native-session
+            --dir /run/sshd --dir /var/empty --dir /var/lib/sshd)
+  fi
+  [[ $size =~ ^[0-9]{3,4}x[0-9]{3,4}$ && $# -le 2 ]]
+  scratch=$(mktemp -d /tmp/remote-install.XXXXXXXX)
+  trap 'rm -rf -- "$scratch"' EXIT
+  mkdir "$scratch"/{repo,result}
+  # Only the contents of the Git index are used, never the Git configuration.
+  git checkout-index --all --prefix="$scratch/repo/"
+  printf 'tester:x:%s:%s::/tmp/home:/bin/bash\n' "$UID" "$(id -g)" > "$scratch/passwd"
+  printf 'tester:x:%s:\n' "$(id -g)" > "$scratch/group"
+  if (( ${#server[@]} )); then
+    printf 'root:x:0:0::/root:/bin/sh\nsshd:x:74:74::/var/empty:/bin/false\ntablet:x:%s:%s::/tmp/tv:/bin/sh\n' \
+      "$UID" "$(id -g)" >> "$scratch/passwd"
+    printf 'root:x:0:\nsshd:x:74:\n' >> "$scratch/group"
+    python3 -IB -c 'import runpy; print(runpy.run_path("tests/native-openssh")["SHIM"])' > "$scratch/ssh"
+    chmod 700 "$scratch/ssh"
+    server+=(--ro-bind "$scratch/ssh" /usr/bin/ssh)
+  fi
+  printf 'passwd: files\ngroup: files\n' > "$scratch/nsswitch"
+  cat > "$scratch/bus.conf" <<'BUS'
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp/runtime</listen>
+  <policy context="default">
+    <allow own="*"/>
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+  </policy>
+</busconfig>
+BUS
+  timeout -k 4 75 bwrap --unshare-all --die-with-parent --new-session --clearenv \
+    --hostname fixture --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
+    --symlink usr/lib /lib64 --proc /proc --dev /dev --tmpfs /tmp --tmpfs /run --tmpfs /var \
+    --ro-bind /etc/fonts /etc/fonts --ro-bind /etc/localtime /etc/localtime \
+    --ro-bind "$scratch/passwd" /etc/passwd --ro-bind "$scratch/group" /etc/group \
+    --ro-bind "$scratch/nsswitch" /etc/nsswitch.conf --ro-bind "$scratch/repo" /source \
+    "${server[@]}" "${shell_root[@]}" \
+    --ro-bind "$PWD/tests/test-install" /fixture/check --bind "$scratch/result" /result \
+    --ro-bind "$scratch/bus.conf" /fixture/bus.conf --perms 0700 --dir /tmp/runtime \
+    --setenv HOME /tmp/home --setenv USER tester --setenv LC_ALL C.UTF-8 \
+    --setenv XDG_RUNTIME_DIR /tmp/runtime --setenv OMARCHY_PATH /usr/share/omarchy \
+    --setenv PATH /usr/share/omarchy/bin:/usr/bin:/bin --setenv SHELL /bin/bash \
+    --setenv QT_QPA_PLATFORM wayland --setenv QT_QUICK_BACKEND software \
+    --setenv WLR_BACKENDS headless --setenv WLR_HEADLESS_OUTPUTS 1 --setenv WLR_RENDERER pixman \
+    --setenv WLR_LIBINPUT_NO_DEVICES 1 --setenv GIT_TERMINAL_PROMPT 0 \
+    --chdir /tmp -- /usr/bin/dbus-run-session --config-file=/fixture/bus.conf -- /fixture/check "$size" </dev/null
+  if [[ -n ${2:-} ]]; then
+    [[ ! -e $2 && ! -L $2 ]]
+    install -m600 "$scratch/result/panel.png" "$2"
+  fi
+  exit 0
+fi
+[[ $PWD == /tmp && $HOME == /tmp/home && ! -e /home && ! -e /dev/uinput && -e /source/manifest.json ]]
+grep -q ' /tmp .* - tmpfs ' /proc/self/mountinfo
+[[ $(awk -F: 'NR>2 {gsub(/ /,"",$1); print $1}' /proc/net/dev) == lo ]]
+id=io.github.tcballard.tvremote
+dest=$HOME/.config/omarchy/plugins/$id
+conf=$HOME/.config/omarchy-tv-remote
+mkdir -m700 "$HOME" source
+cp -r /source/. source/
+git init -q -b main source
+commit_source() {
+  git -C source add .
+  git -C source -c user.name=Fixture -c user.email=tester@example.invalid commit -qm Fixture
+}
+commit_source
+cleanup() {
+  local status=$?
+  if (( status != 0 )); then
+    tail -n 10 sway.log shell.log 2>/dev/null || :
+  fi
+  if [[ -n ${app:-} ]]; then kill "$app" 2>/dev/null || :; fi
+  if [[ -n ${wm:-} ]]; then kill "$wm" 2>/dev/null || :; fi
+}
+trap cleanup EXIT
+trap 'echo "Check failed at line $LINENO" >&2' ERR
+printf 'output * mode %s\nxwayland disable\ndefault_border none\n' "$1" > sway.conf
+sway -c "$PWD/sway.conf" >sway.log 2>&1 &
+wm=$!
+for _ in {1..100}; do
+  for sock in "$XDG_RUNTIME_DIR"/wayland-*; do
+    if [[ -S $sock ]]; then export WAYLAND_DISPLAY=${sock##*/}; break 2; fi
+  done
+  sleep .05
+done
+test -n "${WAYLAND_DISPLAY:-}"
+quickshell -p "$OMARCHY_PATH/shell" --no-color >shell.log 2>&1 &
+app=$!
+await_reply() {
+  local expected=$1; shift
+  for _ in {1..60}; do
+    if [[ $(omarchy-shell "$@" 2>/dev/null) == "$expected" ]]; then return; fi
+    kill -0 "$app" || return 1
+    sleep .08
+  done
+  echo "No expected reply to $*" >&2
+  return 1
+}
+for _ in {1..90}; do
+  if omarchy-shell shell ping >/dev/null 2>&1; then break; fi
+  kill -0 "$app"
+  sleep .1
+done
+omarchy-shell shell ping >/dev/null
+if [[ -n ${DIRECT_INSTALL:-} ]]; then
+  mkdir -p "$HOME/.config/omarchy-ipad"
+  git clone --quiet -- file:///tmp/source "$dest"
+  "$dest/bin/plugin" enable
+  "$dest/bin/plugin" enable
+else
+  omarchy plugin add file:///tmp/source --yes --enable
+fi
+version=$(jq -r .version "$dest/manifest.json")
+await_reply "$version" tvremote runtimeVersion
+omarchy-shell shell listPlugins | jq -e --arg id "$id" 'any(.[]; .id==$id and .enabled)' >/dev/null
+[[ ! -e $conf ]]
+for pass in {1..10}; do
+  await_reply CLOSED tvremote status
+  [[ $(omarchy-shell tvremote open) == ok ]]
+  await_reply UNPAIRED tvremote status
+  if [[ $pass == 1 ]]; then
+    sleep .35
+    grim /result/panel.png
+  fi
+  [[ $(omarchy-shell tvremote close) == ok ]]
+done
+await_reply CLOSED tvremote status
+[[ ! -e $conf ]]
+python3 -IB "$dest/tests/check-runtime.py"
+if [[ -x /fixture/native-session ]]; then
+  python3 -IB "$dest/tests/ui-openssh.py" "$1"
+  await_reply CLOSED tvremote status
+fi
+"$dest/bin/shortcut"
+"$dest/bin/shortcut"
+launcher="$HOME/.local/share/applications/$id.desktop"
+desktop-file-validate "$launcher"
+"$dest/bin/shortcut" remove
+[[ ! -e $launcher ]]
+echo 'keep' > "$launcher"
+if "$dest/bin/shortcut" > /dev/null 2>&1; then exit 1; fi
+[[ $(cat "$launcher") == keep ]]
+# Use only a synthetic key in this namespace. Its public part is discarded.
+"$dest/bin/pair" init >/dev/null
+pair_hash=$(sha256sum "$conf"/id_ed25519*)
+if [[ -n ${DIRECT_INSTALL:-} ]]; then
+  if git clone --quiet -- file:///tmp/source "$dest" >dup.log 2>&1; then exit 1; fi
+elif omarchy plugin add file:///tmp/source --yes >dup.log 2>&1; then exit 1; fi
+grep -q "already" dup.log
+printf 'fixture\n' > source/version-test
+commit_source
+if [[ -n ${DIRECT_INSTALL:-} ]]; then
+  git -C "$dest" pull --quiet --ff-only
+  "$dest/bin/plugin" reload
+else
+  omarchy plugin update "$id" --yes
+fi
+await_reply "$version" tvremote runtimeVersion
+[[ $(cat "$dest/version-test") == fixture && $(sha256sum "$conf"/id_ed25519*) == "$pair_hash" ]]
+if [[ -n ${DIRECT_INSTALL:-} ]]; then
+  "$dest/bin/plugin" disable
+  mv "$dest" /tmp/disabled
+  omarchy-shell shell rescanPlugins >/dev/null
+else
+  omarchy plugin remove "$id" --yes
+fi
+[[ ! -e $dest && $(sha256sum "$conf"/id_ed25519*) == "$pair_hash" ]]
+echo "PASS $1 shell add, enable, status, 10 opens, shortcut, duplicate refusal, update and removal with pairing preserved"

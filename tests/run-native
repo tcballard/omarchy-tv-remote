@@ -1,0 +1,52 @@
+#!/bin/bash
+# Tests use only test transports, a private session bus and pipe-backed input.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+ulimit -c 0
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+mode=${1:-host}
+audio=()
+case "$mode" in
+  host|all) ;;
+  portable) mode=host; audio=(--no-service) ;;
+  *) echo 'Usage: tests/run-native [host|all|portable]' >&2; exit 2 ;;
+esac
+./build-native "$mode"
+host=build/host
+tests/run-native-policy
+python3 -IB tests/test-native-focus.py --sockets
+timeout -k 3 18 dbus-run-session -- "$host/native-media"
+python3 -IB tests/test-native-audio.py "$host/native-audio" "${audio[@]}"
+python3 -IB tests/native-client.py "$host/test-link"
+python3 -IB tests/native-paired.py "$host/test-link" "$host/native-session"
+if [[ $mode == host ]]; then exit 0; fi
+bin/package check
+sdk=${ORCHARD_SDK:-$HOME/.cache/orchard/sdk/j42d}
+arm=("$(command -v qemu-aarch64-static)" -cpu cortex-a57 -L "$(realpath "$sdk")" -E LD_BIND_NOW=1)
+# Force all symbols to resolve. Invalid options fail before any pairing or input.
+for target in receive tv-link; do
+  code=0
+  timeout -k 2 10 env -i HOME="$work" PATH=/usr/bin:/bin "${arm[@]}" "libexec/aarch64/$target" \
+      --test-transport </dev/null >"$work/entry.out" 2>"$work/entry.err" || code=$?
+  [[ $code == 1 && ! -s "$work/entry.err" ]]
+  if [[ $target == receive ]]; then
+    [[ ! -s "$work/entry.out" ]]
+  else
+    printf 'ERROR\n' | cmp - "$work/entry.out"
+  fi
+done
+echo 'PASS packaged ARM64 programs loaded and rejected test mode'
+timeout -k 2 25 dbus-run-session -- "${arm[@]}" build/arm/native-media
+for program in native-session test-link; do
+  {
+    printf '#!/bin/bash\nexec '
+    printf '%q ' "${arm[@]}" "$PWD/build/arm/$program"
+    printf '"$@"\n'
+  } > "$work/$program"
+  chmod 700 "$work/$program"
+done
+python3 -IB tests/native-paired.py "$work/test-link" "$work/native-session"
+tests/native-openssh --packaged
+echo 'PASS paired controller and emulated ARM64 receiver'

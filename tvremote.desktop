@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Omarchy TV Remote
+Comment=Control a paired TV with gestures, buttons or the keyboard
+Keywords=Television;Media;Remote;Playback;
+Exec=omarchy-shell tvremote open
+Icon=io.github.tcballard.tvremote
+Categories=Utility;
+Terminal=false

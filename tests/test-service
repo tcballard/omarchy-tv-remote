@@ -1,0 +1,277 @@
+#!/bin/bash
+# Load the plugin on a private Sway seat with a synthetic peer only.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+seat_size=375x667
+case ${1:-} in
+  --native) seat_size=1280x720 ;;
+  --pair) seat_size=320x568 ;;
+  '') ;;
+  *) echo 'Usage: tests/test-service [--native|--pair]' >&2; exit 2 ;;
+esac
+source tests/ui-seat
+for item in /usr/share/omarchy/shell/*; do
+  [[ ${item##*/} == shell.qml ]] || ln -s "$item" "$work/config/${item##*/}"
+done
+cp Service.qml "$work/config/"
+cp -r i18n "$work/config/"
+cat >"$work/peer" <<'FAKE'
+#!/bin/bash
+set -eu
+events="$HOME/../events"
+printf 'open\n' >> "$events"
+if [[ ${!#} == tv-remote-v2 ]]; then
+  printf 'Ready v2\nState Video Sound 7\nKeyboard aabbccddeeff\nTheme #111111 #333333 #ffffff\n'
+else
+  [[ $# == 1 && $1 == --ui-v2 ]]
+  printf 'READY\nSTATE Video Sound 7\nKeyboard aabbccddeeff\nTHEME #111111 #333333 #ffffff\n'
+fi
+while IFS= read -r frame; do
+  # Never retain keyboard data, including unrecognized test output.
+  case $frame in
+    'Text aabbccddeeff 1 Caf%C3%A9%20%F0%9F%8E%A5') result=unicode ;;
+    Up|Back|Down) result=$frame ;;
+    *) result=unexpected ;;
+  esac
+  printf '%s\n' "$result" >> "$events"
+done
+printf 'closed\n' >> "$events"
+if [[ ${!#} == --ui-v2 ]]; then
+  # Late output from the old process must not complete a new connection.
+  /usr/bin/sleep .12
+  printf 'READY\nSTATE Home None\n'
+fi
+FAKE
+runner=(/usr/bin/quickshell)
+expected='open\nunicode\nUp\nclosed\nopen\nBack\nclosed\nopen\nDown\nclosed\n'
+if [[ ${1:-} == --native ]]; then
+  client=build/host/test-link
+  pair="$work/home/.config/omarchy-tv-remote"
+  [[ $(env -i HOME="$work/home" PATH="$work/home" "$client" --test-transport) == "TEST CONTROLLER" ]]
+  mkdir -p "$pair"
+  printf 'fixture\n' > "$pair/id_ed25519"
+  printf '192.168.25.8\n' > "$pair/host"
+  printf 'omarchy-tv ssh-ed25519 fake\n' > "$pair/known_hosts"
+  install -m700 "$work/peer" "$work/home/ssh"
+  install -m700 "$client" "$work/config/bin/tv-link"
+  runner=(/usr/bin/env PATH="$work/home" /usr/bin/quickshell)
+else
+  install -m700 "$work/peer" "$work/config/bin/tv-link"
+fi
+cat >"$work/config/shell.qml" <<'QML'
+import QtQuick
+import Quickshell
+ShellRoot {
+  id: demo
+  property bool sessionLocked: false
+  property int step: 0
+  property int waits: 0
+  Service { id: service; shell: demo }
+  function verify(condition) {
+    if (!condition) {
+      console.error("Service failed at step", step, service.statusRemote())
+      Qt.exit(1)
+    }
+  }
+  Timer {
+    interval: 175; repeat: true; running: true
+    onTriggered: {
+      if ([1,3,5].includes(demo.step)) {
+        if ((service.linkState === "CONNECTING" ||
+            (service.linkState === "READY" && service.tvColors.length !== 3)) && demo.waits++ < 28) return
+        demo.waits = 0
+        demo.verify(service.statusRemote() === "READY" && service.keyboardToken === "aabbccddeeff" &&
+                    service.activeContext === "Video" && service.playbackControls === 7 &&
+                    service.sound === "Sound" && service.tvColors.length === 3)
+      }
+      if (demo.step === 0) {
+        demo.verify(service.statusRemote() === "CLOSED")
+        demo.verify(service.toggleRemote() === "ok")
+        demo.verify(service.statusRemote() === "CONNECTING")
+        service.sendKey("Play")
+      } else if (demo.step === 1) {
+        service.sendText("Café 🎥",true)
+        service.sendText("bad\nHome",false)
+        service.sendKey("Up")
+        service.sendKey("bad\nHome")
+      } else if (demo.step === 2) {
+        demo.sessionLocked = true
+        demo.verify(service.statusRemote() === "CLOSED" && service.openRemote() === "locked" &&
+                    service.toggleRemote() === "locked" && !service.keyboardToken)
+        service.sendKey("Play")
+        demo.sessionLocked = false
+        service.openRemote()
+        demo.verify(service.statusRemote() === "CONNECTING")
+        service.sendKey("Right")
+      } else if (demo.step === 3) {
+        service.sendKey("Back")
+      } else if (demo.step === 4) {
+        service.toggleRemote()
+        demo.verify(service.statusRemote() === "CLOSED")
+        service.toggleRemote()
+        demo.verify(service.statusRemote() === "CONNECTING")
+        service.sendKey("Select")
+      } else if (demo.step === 5) {
+        service.sendKey("Down")
+      } else if (demo.step === 6) {
+        service.closeRemote()
+        service.closeRemote()
+      } else if (demo.step === 7) {
+        if (service.closing && demo.waits++ < 25) return
+        demo.verify(!service.closing && service.statusRemote()==="CLOSED" &&
+                    !service.keyboardToken && !service.tvColors.length && service.activeContext==="Home")
+        Qt.quit()
+      }
+      demo.step++
+    }
+  }
+}
+QML
+if [[ ${1:-} == --pair ]]; then
+  # Both helpers are fixture-only. Never use a configured client or key.
+  cat >"$work/config/bin/tv-link" <<'FAKE'
+#!/bin/bash
+set -eu
+[[ $# == 1 && $1 == --ui-v2 ]]
+printf 'open\n' >> "$HOME/../events"
+if [[ ! -e $HOME/paired ]]; then printf 'UNPAIRED\n'; exit 1; fi
+printf 'READY\n'
+if IFS= read -r frame; then exit 1; fi
+printf 'closed\n' >> "$HOME/../events"
+FAKE
+  cat >"$work/config/bin/pair" <<'FAKE'
+#!/bin/bash
+set -eu
+[[ $# == 1 ]]
+events="$HOME/../events"
+key="ssh-ed25519 $(printf 'A%.0s' {1..68})"
+case $1 in
+  init)
+    printf 'init\n' >> "$events"
+    if [[ ! -e $HOME/first ]]; then : > "$HOME/first"; printf 'unexpected\n'; fi
+    printf '%s\n' "$key"
+    ;;
+  pin-stdin)
+    IFS= read -r value
+    [[ $value == "omarchy-tv-v1 viewer@10.0.0.8 $key" ]]
+    if IFS= read -r rest || [[ -n $rest ]]; then exit 1; fi
+    if [[ ! -e $HOME/rejected ]]; then
+      : > "$HOME/rejected"
+      printf 'rejected\n' >> "$events"
+      exit 1
+    fi
+    : > "$HOME/paired"
+    printf 'pinned\n' >> "$events"
+    ;;
+  *) exit 1 ;;
+esac
+FAKE
+  chmod 700 "$work/config/bin/"{pair,tv-link}
+  cat >"$work/config/shell.qml" <<'QML'
+import QtQuick
+import Quickshell
+ShellRoot {
+  id: demo
+  property bool sessionLocked: false
+  property int step: 0
+  readonly property string fixture: "ssh-ed25519 "+"A".repeat(68)
+  Service { id: service; shell: demo }
+  function verify(ok) {
+    if (!ok) {
+      console.error("Service failed at pairing step",step,service.statusRemote(),service.setupState)
+      Qt.exit(1)
+    }
+  }
+  function cleared(error="") {
+    verify(!service.setupState && !service.publicKey && service.pairError===error)
+  }
+  Timer {
+    interval: 150; repeat:true; running:true
+    onTriggered: {
+      if (service.linkState==="CONNECTING" || service.closing ||
+          ["creating","pinning"].includes(service.setupState)) return
+      if ([3,4,5,7,9].includes(demo.step)) {
+        demo.verify(service.setupState==="request" && service.publicKey===demo.fixture &&
+                    service.statusRemote()==="UNPAIRED" && !service.pairError)
+      }
+      switch (demo.step) {
+      case 0:
+        service.beginPair()
+        demo.cleared()
+        service.openRemote()
+        break
+      case 1:
+        demo.verify(service.statusRemote()==="UNPAIRED")
+        demo.cleared()
+        service.linkState="UNTRUSTED"
+        service.beginPair()
+        demo.cleared()
+        service.linkState="UNPAIRED"
+        service.beginPair()
+        service.beginPair()
+        break
+      case 2:
+        demo.cleared("pairFailed")
+        service.beginPair()
+        break
+      case 3:
+        service.finishPair("omarchy-tv-v1 root@10.0.0.8 "+demo.fixture)
+        demo.cleared("invalidReply")
+        service.beginPair()
+        break
+      case 4:
+        service.cancelPair()
+        demo.cleared()
+        service.beginPair()
+        break
+      case 5:
+        demo.sessionLocked=true
+        demo.cleared()
+        demo.verify(service.statusRemote()==="CLOSED")
+        demo.sessionLocked=false
+        service.openRemote()
+        break
+      case 6:
+        demo.verify(service.statusRemote()==="UNPAIRED")
+        demo.cleared()
+        service.beginPair()
+        break
+      case 7:
+      case 9:
+        service.finishPair("omarchy-tv-v1 viewer@10.0.0.8 "+demo.fixture)
+        demo.verify(service.setupState==="pinning" && !service.publicKey)
+        break
+      case 8:
+        demo.cleared("pairFailed")
+        service.beginPair()
+        break
+      case 10:
+        demo.verify(service.statusRemote()==="READY")
+        demo.cleared()
+        service.closeRemote()
+        break
+      case 11:
+        demo.verify(service.statusRemote()==="CLOSED")
+        Qt.quit()
+        break
+      }
+      demo.step++
+    }
+  }
+}
+QML
+  expected='open\ninit\ninit\ninit\ninit\nopen\ninit\nrejected\ninit\npinned\nopen\nclosed\n'
+fi
+if ! "${private[@]}" timeout -k 2 24 dbus-run-session --config-file="$work/bus.conf" -- \
+  "${runner[@]}" -p "$work/config" --no-color >"$work/log" 2>&1 ||
+   ! diff -u <(printf '%b' "$expected") "$work/events"; then
+  tail -25 "$work/log"
+  exit 1
+fi
+if grep -qE 'ssh-ed25519|omarchy-tv-v1' "$work/log"; then echo 'Unexpected pairing details in shell log' >&2; exit 1; fi
+if grep -E 'Binding loop|ReferenceError|TypeError|Cannot assign|is not a type|Service failed' "$work/log"; then exit 1; fi
+if [[ ${1:-} == --pair ]]; then
+  echo "Guided pairing passed request, rejection, cancel, lock, stdin pinning and reconnect on $seat_size"
+  exit 0
+fi
+echo "Shell service passed toggle, filtering, lock, immediate reopen and close on $seat_size"

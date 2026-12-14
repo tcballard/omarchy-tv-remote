@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.tcballard.tvremote",
+  "name": "Omarchy TV Remote",
+  "version": "0.8.0",
+  "author": "Tom Ballard",
+  "description": "Navigate, type and control playback on a paired TV over a private network.",
+  "kinds": ["service", "bar-widget"],
+  "entryPoints": { "service": "Service.qml", "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Omarchy TV Remote",
+    "description": "Show or hide the paired TV controller",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

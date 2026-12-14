@@ -1,0 +1,22 @@
+#!/bin/bash
+# Only pipe-backed sessions. Never link the production text/keyboard helpers
+# under names that the receiver can call during an offline test.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+work=$(mktemp -d "${TMPDIR:-/tmp}/native-policy.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+mkdir -m 700 "$work/home" "$work/home/runtime"
+export HOME="$work/home" XDG_RUNTIME_DIR="$work/home/runtime" TMPDIR="$work"
+export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
+export XDG_STATE_HOME="$HOME/.local/state" XDG_CACHE_HOME="$HOME/.cache"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-bus"
+unset DISPLAY WAYLAND_DISPLAY SSH_AUTH_SOCK SSH_ORIGINAL_COMMAND
+pkg-config --exists --print-errors glib-2.0
+read -r -a cflags <<<"$(pkg-config --cflags glib-2.0)"
+read -r -a libs <<<"$(pkg-config --libs glib-2.0)"
+opts=(-std=c++17 -O2 -I native -Wall -Wextra -Werror -pthread "${cflags[@]}")
+g++ "${opts[@]}" -DsendText=unusedSendText -Dutility=unusedUtility -c native/io.cpp -o "$work/io.o"
+g++ "${opts[@]}" tests/native-policy.cpp native/receiver.cpp native/actions.cpp "$work/io.o" \
+    -Wl,--wrap=access,--wrap=getrandom,--wrap=posix_spawnp "${libs[@]}" -o "$work/test"
+timeout 20 "$work/test" </dev/null

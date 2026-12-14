@@ -1,0 +1,49 @@
+#!/bin/bash
+# For Omarchy shells with the plugin IPC but without the plugin CLI.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+id=io.github.tcballard.tvremote
+mode=${1:-enable}
+if [[ $EUID == 0 || $# -gt 1 || ! $mode =~ ^(enable|disable|reload)$ ]]; then
+  echo 'Run bin/plugin [enable|disable|reload] as the desktop user.' >&2
+  exit 2
+fi
+if [[ $(pwd -P) != "$HOME/.config/omarchy/plugins/$id" ]]; then
+  echo "Use the installed plugin under ~/.config/omarchy/plugins/$id." >&2
+  exit 1
+fi
+export OMARCHY_PATH=${OMARCHY_PATH:-/usr/share/omarchy}
+version=$(jq -er --arg id "$id" 'select(.id==$id) | .version' manifest.json)
+if [[ $mode == disable ]]; then
+  [[ $(omarchy-shell shell setPluginEnabled "$id" false) == ok ]]
+  echo "Disabled $id"
+  exit 0
+fi
+case $(uname -m) in
+  aarch64|arm64) arch=aarch64 ;;
+  x86_64|amd64) arch=x86_64 ;;
+  *) echo 'This controller needs a 64-bit ARM or x86 Omarchy system.' >&2; exit 1 ;;
+esac
+[[ -x /usr/bin/ssh && -x bin/tv-link && -x libexec/$arch/tv-link ]]
+(cd libexec && sha256sum --check --quiet SHA256SUMS)
+if [[ $mode == reload ]]; then
+  omarchy-shell shell reloadPlugins >/dev/null
+else
+  omarchy-shell shell rescanPlugins >/dev/null
+  for _ in {1..50}; do
+    if omarchy-shell shell listPlugins | jq -e --arg id "$id" 'any(.[]; .id==$id)' >/dev/null; then break; fi
+    sleep .08
+  done
+  if ! omarchy-shell shell listPlugins | jq -e --arg id "$id" 'any(.[]; .id==$id and .enabled)' >/dev/null; then
+    [[ $(omarchy-shell shell enablePlugin "$id" '{}') == ok ]]
+  fi
+fi
+for _ in {1..50}; do
+  if [[ $(omarchy-shell tvremote runtimeVersion 2>/dev/null) == "$version" ]]; then
+    echo "Ready to open Omarchy TV Remote $version"
+    exit 0
+  fi
+  sleep .08
+done
+echo 'The installed service did not load. Check plugin settings and the shell log.' >&2
+exit 1

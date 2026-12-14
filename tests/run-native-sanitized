@@ -1,0 +1,32 @@
+#!/bin/bash
+# Run only instrumented test programs and synthetic transports from the plugin checkout.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+ulimit -c 0
+temp=$(mktemp -d /tmp/native-policy.XXXXXXXX)
+trap 'rm -rf -- "$temp"' EXIT
+mkdir -p "$temp/home" "$temp/home/runtime"
+export HOME="$temp/home" XDG_RUNTIME_DIR="$temp/home/runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$temp/home/runtime/missing"
+unset DISPLAY WAYLAND_DISPLAY SSH_AUTH_SOCK SSH_ORIGINAL_COMMAND
+export LC_ALL=C.UTF-8
+flags=(-std=c++17 -O1 -g1 -I native -Wall -Wextra -pthread -fno-omit-frame-pointer
+       "-fsanitize=address,undefined" -fno-sanitize-recover=all)
+read -r -a glib <<<"$(pkg-config --cflags --libs glib-2.0)"
+g++ "${flags[@]}" -DsendText=unusedSendText -Dutility=unusedUtility -c native/io.cpp "${glib[@]}" -o "$temp/io.o"
+g++ "${flags[@]}" tests/native-policy.cpp native/receiver.cpp native/actions.cpp "$temp/io.o" \
+    -Wl,--wrap=access,--wrap=getrandom,--wrap=posix_spawnp "${glib[@]}" -o "$temp/policy"
+timeout -k 2 30 "$temp/policy" </dev/null
+read -r -a json <<<"$(pkg-config --cflags --libs json-c)"
+g++ "${flags[@]}" -DTVREMOTE_MOCK_IO native/focus.cpp tests/native-focus.cpp "${json[@]}" \
+    -Wl,--wrap=lstat,--wrap=socket,--wrap=connect,--wrap=getsockopt,--wrap=send,--wrap=recv,--wrap=poll -o "$temp/focus"
+timeout -k 2 20 "$temp/focus" </dev/null
+make --no-print-directory -j2 -f native/Makefile OUT="$temp/check" CXX=g++ \
+    CXXFLAGS="${flags[*]}" LDFLAGS="-fsanitize=address,undefined -pthread -Wl,--as-needed" check-programs
+cd "$temp/check"
+timeout -k 2 25 dbus-run-session -- ./native-media
+cd - >/dev/null
+python3 -IB tests/test-native-audio.py "$temp/check/native-audio"
+python3 -IB tests/native-paired.py "$temp/check/test-link" "$temp/check/native-session"
+python3 -IB tests/native-client.py "$temp/check/test-link"
+echo 'PASS AddressSanitizer and UndefinedBehaviorSanitizer checks.'

@@ -1,0 +1,24 @@
+#!/bin/bash
+# Cross-compile user applications against the existing j42d SDK. No images,
+# package installation, SSH, devices or changes to the live plugins.
+set -euo pipefail
+cd "$(dirname "$0")"
+umask 077
+target=${1:-host}
+case "$target" in host|arm|all) ;; *) echo 'Usage: ./build-native [host|arm|all]' >&2; exit 2 ;; esac
+build() (
+    local dest=$1 cxx=g++
+    shift
+    unset PKG_CONFIG_PATH PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR
+    if [[ $dest == arm ]]; then
+        cxx=aarch64-linux-gnu-g++
+        export PKG_CONFIG_SYSROOT_DIR="${ORCHARD_SDK:-$HOME/.cache/orchard/sdk/j42d}"
+        export PKG_CONFIG_LIBDIR="$PKG_CONFIG_SYSROOT_DIR/usr/lib/pkgconfig:$PKG_CONFIG_SYSROOT_DIR/usr/share/pkgconfig"
+        test -r "$PKG_CONFIG_SYSROOT_DIR/usr/lib/ld-linux-aarch64.so.1"
+    fi
+    pkg-config --exists --print-errors gio-2.0 json-c libpulse
+    command -v "$cxx" >/dev/null
+    make --no-print-directory -f native/Makefile -j"${BUILD_JOBS:-3}" OUT="build/$dest" CXX="$cxx" "$@"
+)
+if [[ $target != arm ]]; then build host receiver clients check-programs; fi
+if [[ $target != host ]]; then build arm receiver clients check-programs; fi

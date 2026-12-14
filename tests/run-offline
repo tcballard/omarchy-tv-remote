@@ -1,0 +1,19 @@
+#!/bin/bash
+# Start neither a desktop nor an SSH session. Use clean test state.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+mkdir -m 700 "$work/home" "$work/runtime"
+unset WAYLAND_DISPLAY DISPLAY SSH_AUTH_SOCK SSH_ORIGINAL_COMMAND
+export HOME="$work/home" XDG_RUNTIME_DIR="$work/runtime"
+export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
+export XDG_STATE_HOME="$HOME/.local/state" XDG_CACHE_HOME="$HOME/.cache"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$work/runtime/no-bus"
+export QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_QPA_PLATFORMTHEME='' QML_DISABLE_DISK_CACHE=1
+python3 -IB tests/check-runtime.py
+python3 -IB tests/test-pairing.py
+/usr/lib/qt6/bin/qmltestrunner -input tests
+desktop-file-validate tvremote.desktop
+if command -v omarchy-plugin-validate >/dev/null; then omarchy-plugin-validate .; fi

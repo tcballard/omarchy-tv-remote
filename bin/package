@@ -1,0 +1,28 @@
+#!/bin/bash
+# Maintainer tool. Regenerate the bundled native programs from this checkout.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+case ${1:-check} in check|refresh) ;; *) echo 'Usage: bin/package [check|refresh]' >&2;exit 2;;esac
+test "$(uname -m)" = x86_64 || { echo 'Package both builds on an x86-64 host with the ARM toolchain.' >&2; exit 1; }
+./build-native all
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir -p "$scratch"/{x86_64,aarch64}
+strip --strip-unneeded --remove-section=.comment -o "$scratch/x86_64/tv-link" build/host/tv-link
+for name in tv-link receive; do
+  aarch64-linux-gnu-strip --strip-unneeded --remove-section=.comment -o "$scratch/aarch64/$name" "build/arm/$name"
+done
+(
+  cd "$scratch"
+  sha256sum aarch64/{receive,tv-link} x86_64/tv-link > SHA256SUMS
+)
+python3 -IB tests/check-runtime.py "$scratch"
+if [[ ${1:-check} == refresh ]]; then
+    for prog in aarch64/{receive,tv-link} x86_64/tv-link; do
+        install -Dm755 "$scratch/$prog" "libexec/$prog"
+    done
+    install -m644 "$scratch/SHA256SUMS" libexec/SHA256SUMS
+fi
+diff -qr "$scratch" libexec
+echo 'PASS shipped native programs match rebuilt files byte for byte'

@@ -1,0 +1,282 @@
+#!/usr/bin/python3 -IB
+"""Check both builds of the production controller against the ARM pipe receiver over OpenSSH."""
+import argparse
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import runpy
+import subprocess as sp
+import time
+
+
+# Only the transport changes. Real ssh + inetd-mode sshd communicate over
+# pipes in a private network namespace. No listener or inherited ssh-agent.
+SHIM = """#!/bin/sh
+set -eu
+if test -p "$HOME/gate"; then
+    read -r token <"$HOME/gate"
+    test "$token" = start
+fi
+exec /fixture/ssh -o 'ProxyCommand=/usr/bin/sshd -i -f /tmp/sshd_config -E /dev/null' "$@"
+"""
+SERVER = """HostKey /tmp/host
+AuthorizedKeysFile .ssh/authorized_keys
+PermitRootLogin no
+PermitUserRC no
+UseDNS no
+UsePAM no
+AllowUsers tablet viewer
+AuthenticationMethods publickey
+KbdInteractiveAuthentication no
+PasswordAuthentication no
+DisableForwarding yes
+PidFile none
+LogLevel ERROR
+"""
+CONFIG = '.config/omarchy-tv-remote'
+ADDRESS = '10.0.0.10'
+FORCED = b'restrict,command="~/.config/omarchy-tv-remote/receive" '
+RECEIVER = """#!/bin/sh
+set -eu
+test "$SSH_ORIGINAL_COMMAND" = tv-remote-v2
+export XDG_RUNTIME_DIR="$HOME/runtime" DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/no-bus
+export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/no-system PULSE_SERVER=unix:/tmp/no-sink
+echo "$$ $USER" >> "$HOME/sessions"
+exec 3>"$HOME/events"
+exec /usr/bin/qemu-aarch64-static -L /sdk -cpu cortex-a57 /fixture/native-session 3
+"""
+
+
+def isolate():
+    root = Path(__file__).resolve().parents[1]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--packaged', action='store_true',
+                        help='test the stripped libexec controllers and validate the packaged receiver')
+    args = parser.parse_args()
+    uid, gid = os.getuid(), os.getgid()
+    if not uid or not gid or uid != os.geteuid() or gid != os.getegid():
+        parser.error('Use your unprivileged desktop account')
+    sdk = Path(os.environ.get('ORCHARD_SDK', Path.home()/'.cache/orchard/sdk/j42d'))
+    if not (sdk/'lib/ld-linux-aarch64.so.1').is_file():
+        parser.error('Expected an ARM64 SDK. Set ORCHARD_SDK.')
+    for tool in ('bwrap', 'ssh', 'ssh-keygen', 'sshd', 'qemu-aarch64-static'):
+        if not os.access('/usr/bin/'+tool, os.X_OK):
+            parser.error('Missing local tool ' + tool)
+    if args.packaged:
+        runpy.run_path(str(root/'tests/check-runtime.py'))['check'](root/'libexec')
+    host = root/('libexec/x86_64' if args.packaged else 'build/host')
+    arm = root/('libexec/aarch64' if args.packaged else 'build/arm')
+    files = {
+        '/fixture/test': Path(__file__).resolve(),
+        '/fixture/ssh': Path('/usr/bin/ssh'),
+        '/fixture/paired.py': root/'tests/native-paired.py',
+        '/fixture/bin/pair': root/'bin/pair',
+        '/fixture/libexec/aarch64/receive': arm/'receive',
+        '/fixture/host': host/'tv-link',
+        '/fixture/arm': arm/'tv-link',
+        '/fixture/native-session': root/'build/arm/native-session',
+    }
+    for name, machine in (('host', 62), ('arm', 183), ('native-session', 183)):
+        path = files['/fixture/'+name]
+        if not path.is_file() or path.is_symlink():
+            parser.error('Build the controllers and ARM pipe receiver first')
+        data = path.read_bytes()
+        if not data.startswith(b'\x7fELF\x02\x01') or data[18:20] != bytes((machine, 0)):
+            parser.error('Unexpected executable architecture for ' + name)
+        if name == 'native-session':
+            if b'/dev/uinput' in data:
+                parser.error('Expected only the pipe receiver')
+        elif (b'--test-transport' in data or not all(
+                part in data for part in (b'/usr/bin/ssh', b'-oStrictHostKeyChecking=yes', b'tv-remote-v2'))):
+            parser.error('Use the production controller for ' + name)
+    if any(not path.is_file() or path.is_symlink() for path in files.values()):
+        parser.error('Expected the complete controller, receiver and pairing fixtures')
+    argv = ['/usr/bin/bwrap', '--unshare-all', '--die-with-parent', '--new-session', '--clearenv',
+            '--hostname', 'fixture', '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin',
+            '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib', '/lib64',
+            '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--dir', '/var/empty',
+            '--dir', '/run/sshd', '--dir', '/var/lib/sshd', '--ro-bind', sdk.resolve(), '/sdk',
+            '--setenv', 'PATH', '/usr/bin', '--setenv', 'HOME', '/tmp', '--setenv', 'LC_ALL', 'C.UTF-8']
+    for dest, src in files.items():
+        argv.extend(['--ro-bind', src, dest])
+    # Both test logins map to the only unprivileged uid in this namespace.
+    # sshd supplies the authenticated name in USER, checked on every connection.
+    accounts = ''.join(f'{user}:x:{uid}:{gid}::/tmp/tv:/bin/sh\n' for user in ('tablet', 'viewer'))
+    with ExitStack() as cleanup:
+        handles = []
+        for name, data in {
+            '/etc/passwd': 'root:x:0:0::/root:/bin/sh\nsshd:x:74:74::/var/empty:/bin/false\n' + accounts,
+            '/etc/group': f'root:x:0:\nsshd:x:74:\ntablet:x:{gid}:\n',
+            '/etc/nsswitch.conf': 'passwd: files\ngroup: files\nhosts: files\n',
+            '/usr/bin/ssh': SHIM,
+        }.items():
+            fd = os.memfd_create('fixture')
+            cleanup.callback(os.close, fd)
+            handles.append(fd)
+            os.write(fd, data.encode())
+            os.lseek(fd, 0, os.SEEK_SET)
+            argv.extend(['--perms', '0700', '--ro-bind-data', str(fd), name])
+        try:
+            child = sp.run([*argv, '--chdir', '/tmp', '--', '/usr/bin/python3', '-IB', '/fixture/test'],
+                           stdin=sp.DEVNULL, pass_fds=handles, timeout=60)
+        except sp.TimeoutExpired:
+            raise SystemExit('Isolated OpenSSH checks timed out') from None
+        raise SystemExit(child.returncode)
+
+
+def test():
+    # No key generation before the network, filesystem and device guards.
+    assert Path.cwd() == Path('/tmp') and not Path('/home').exists()
+    assert not Path('/dev/uinput').exists() and not os.environ.get('SSH_AUTH_SOCK')
+    assert any(line.split()[4] == '/tmp' and ' - tmpfs ' in line
+               for line in Path('/proc/self/mountinfo').read_text().splitlines())
+    assert all(line.split(':')[0].strip() == 'lo' for line in Path('/proc/net/dev').read_text().splitlines()[2:])
+    api = runpy.run_path('/fixture/paired.py')
+    pair = runpy.run_path('/fixture/bin/pair')
+    tv = Path('/tmp/tv')
+    clients = {name: Path('/tmp')/name for name in ('host-client', 'arm-client')}
+    for folder in (tv/'runtime', tv/CONFIG, *clients.values()):
+        folder.mkdir(parents=True, mode=0o700)
+    for key in ('host', 'wrong-host'):
+        sp.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'fixture', '-f', key],
+               stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=4, check=True)
+
+    def pair_client(home, *args, reject=False, pipe=None):
+        # init prints a public key. Neither keys nor diagnostics leave the fixture.
+        result = sp.run(['/usr/bin/python3', '-IB', '/fixture/bin/pair', *args],
+                        env=dict(os.environ, HOME=str(home)), timeout=8,
+                        input=pipe, stdin=sp.DEVNULL if pipe is None else None,
+                        stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        assert result.returncode == int(reject), 'unexpected pairing result for ' + args[0]
+
+    public = {}
+    for name, home in clients.items():
+        config = home/CONFIG
+        pair_client(home, 'init')
+        public[name] = pair['key']((config/'id_ed25519.pub').read_bytes())
+        if name == 'arm-client':
+            reply = pair['invitation'](ADDRESS, 'tablet', Path('host.pub').read_bytes())
+            pair_client(home, 'pin-stdin', pipe=reply.encode() + b'\n')
+        else:
+            pair_client(home, 'pin', ADDRESS, 'host.pub')
+        assert (config/'user').read_text() == 'tablet\n'
+        saved = (config/'known_hosts').read_bytes()
+        pair_client(home, 'pin', ADDRESS, 'wrong-host.pub', reject=True)
+        assert (config/'known_hosts').read_bytes() == saved
+    assert len(set(public.values())) == 2
+
+    authorized = tv/'.ssh/authorized_keys'
+    installed = tv/CONFIG
+    active = set()
+
+    def access(action, name):
+        # Exercise the real mutation after device checks would normally run.
+        # Only the dedicated tmpfs home, never the host or a real TV, is supplied.
+        pair['tv_access'](tv, tv.stat().st_dev, installed, action, public[name], pair['RECEIVER'])
+        if action == 'allow':
+            active.add(name)
+        else:
+            active.remove(name)
+        expected = [FORCED + public[key] + pair['TAG'] for key in active]
+        assert sorted(authorized.read_bytes().splitlines()) == sorted(expected)
+
+    for name in clients:
+        access('allow', name)
+    # Separate the validated installation from the forced command permanently
+    # before the first SSH process starts. Re-grants verify the staged copy.
+    installed = installed.rename(tv/'validated')
+    assert (installed/'receive').read_bytes() == pair['RECEIVER'].read_bytes()
+    receiver = tv/CONFIG/'receive'
+    receiver.parent.mkdir(mode=0o700)
+    receiver.write_text(RECEIVER)
+    receiver.chmod(0o700)
+    os.mkfifo(tv/'events', 0o600)
+    sessions = tv/'sessions'
+    sessions.touch()
+
+    def connect(name, *, user=None, fail=None, lose=False, reconnect=False):
+        home = clients[name]
+        if user:
+            pair_client(home, 'pin', ADDRESS, 'host.pub', '--user', user)
+        else:
+            # A pre-existing pairing with no optional user field.
+            (home/CONFIG/'user').unlink(missing_ok=True)
+        server = SERVER.replace('HostKey /tmp/host', 'HostKey /tmp/wrong-host') if fail == 'pin' else SERVER
+        Path('sshd_config').write_text(server)
+        assert receiver.resolve() == receiver and receiver.read_text() == RECEIVER
+        command = (['/fixture/host'] if name == 'host-client' else
+                   ['qemu-aarch64-static', '-L', '/sdk', '-cpu', 'cortex-a57', '/fixture/arm'])
+        before = sessions.read_text().splitlines()
+        gate = home/'gate'
+        with ExitStack() as cleanup:
+            if reconnect:
+                os.mkfifo(gate, 0o600)
+                cleanup.callback(gate.unlink)
+                permit = os.open(gate, os.O_RDWR | os.O_NONBLOCK)
+                cleanup.callback(os.close, permit)
+            fd = os.open(tv/'events', os.O_RDONLY | os.O_NONBLOCK)
+            proc = sp.Popen([*command, '--ui-v2'], env=dict(os.environ, HOME=str(home)),
+                            stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0)
+            try:
+                if reconnect:
+                    # The new session must drain both complete and split stale frames.
+                    proc.stdin.write(b'Select\nSe')
+                    os.write(permit, b'start\n')
+                if fail:
+                    api['expect'](proc.stdout.fileno(), b'UNTRUSTED\n', 'rejected ' + fail)
+                    assert proc.wait(timeout=5) == 1
+                    assert sessions.read_text().splitlines() == before
+                else:
+                    api['expect'](proc.stdout.fileno(), b'READY\nSTATE Home None\n', 'authenticated session')
+                    records = sessions.read_text().splitlines()
+                    assert records[:-1] == before
+                    pid, login = records[-1].split()
+                    assert login == (user or 'tablet'), 'incorrect authenticated account'
+                    prefix = b'lect\n' if reconnect else b''
+                    api['exchange'](proc, fd, prefix + b'Left\nDown\nRight\nUp\n'*32, [105, 108, 106, 103]*32)
+                    api['exchange'](proc, fd, b'Select\nBack\nHome\n', [28, 1, 183])
+                    if lose:
+                        os.close(fd)
+                        fd = -1
+                        proc.stdin.write(b'Select\nSe')
+                        api['expect'](proc.stdout.fileno(), b'OFFLINE\n', 'dropped receiver')
+                        assert proc.wait(timeout=5) == 1
+                    else:
+                        assert proc.communicate(timeout=5) == (b'', b'') and proc.returncode == 0
+                    deadline = time.monotonic() + 2
+                    while Path('/proc', pid).exists() and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    assert not Path('/proc', pid).exists(), 'receiver survived disconnect'
+                    assert sessions.read_text().splitlines() == records
+                assert fd < 0 or os.read(fd, 1) == b''
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+                if proc.poll() is None:
+                    proc.kill()
+                remaining = proc.communicate(timeout=3)
+            assert remaining == (b'', b''), 'unexpected client output'
+
+    for name, other in (tuple(clients), tuple(reversed(clients))):
+        connect(name)  # existing pairing without a user file
+        connect(name, user='viewer', fail='pin')
+        connect(name, user='viewer', lose=True)
+        connect(name, user='viewer', reconnect=True)
+        access('revoke', name)
+        connect(name, user='viewer', fail='client key')
+        connect(other, user='viewer')  # revocation did not affect the other controller
+        access('allow', name)
+        connect(name)
+    assert len(sessions.read_text().splitlines()) == 10
+    print('PASS pairing, production x86_64 and ARM64 controllers, ARM receiver, OpenSSH, 2 keys, 2 accounts, '
+          '10 sessions, 1310 taps, rejected pins and revoked keys, reconnect without replay')
+
+
+if __name__ == '__main__':
+    if not __debug__:
+        raise SystemExit('Run with assertions enabled')
+    os.umask(0o077)
+    if Path(__file__) == Path('/fixture/test'):
+        test()
+    else:
+        isolate()

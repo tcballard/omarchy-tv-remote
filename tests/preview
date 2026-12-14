@@ -1,0 +1,79 @@
+#!/bin/bash
+# Pure Qt renderer. No window on a live display, service or network access.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+out=$(realpath -m "${1:-preview}")
+mkdir -p "$out"
+d=$(mktemp -d)
+trap 'rm -rf -- "$d"' EXIT
+source_dir=$(realpath "${2:-.}")
+cp "$source_dir"/{RemoteButton.qml,GesturePad.qml,Remote.qml,RemoteLayout.qml,Glyph.qml,PairPanel.qml} "$d"
+mkdir -m700 "$d/home" "$d/runtime"
+cat >"$d/Preview.qml" <<QML
+import QtQuick
+import QtQuick.Window
+Window {
+  id: root
+  visible: true
+  readonly property var trial: Qt.application.arguments.slice(-5)
+  readonly property string scenario: trial[0]
+  RemoteLayout {
+    id: layout
+    screenWidth: Number(root.trial[1])
+    screenHeight: Number(root.trial[2])
+  }
+  width: layout.panelWidth
+  height: layout.panelHeight
+  QtObject {
+    id: strings
+    property var words: $(cat "$source_dir/i18n/en.json")
+    function t(key) { return words[key] || key }
+  }
+  Remote {
+    id: view
+    anchors.fill: parent
+    catalog: strings
+    framed: !layout.fullscreen
+    context: ["Video","Paused","SwipeVideo"].includes(root.scenario) ? "Video" :
+             ["Editor","Browser"].includes(root.scenario) ? "Browser" : "Home"
+    linkState: root.trial[3]
+    playbackControls: root.scenario==="Paused" ? 39 : context==="Video" ? 7 : context==="Browser" ? 3 : -1
+    arrows: !root.scenario.startsWith("Swipe")
+    audio: root.scenario==="Silent" ? "None" : "Sound"
+    motion: 0
+    Component.onCompleted: {
+      if(root.scenario==="Pair") { publicKey="ssh-ed25519 "+"A".repeat(68); setupState="request" }
+      if(root.scenario==="PairError") pairError="invalidReply"
+      if(root.scenario==="Guide") showGuide=true
+      if(root.scenario==="Options") { sheet=true; expanded=true }
+      if(["Editor","Browser","Search","PIN"].includes(root.scenario)) {
+        inputMode=({Editor:"masked",Search:"search",PIN:"pin"})[root.scenario] || ""
+        inputGrant="abcdef123456"
+      }
+    }
+  }
+  Timer {
+    interval: 300; running: true
+    onTriggered: {
+      if (["Editor","Search","PIN"].includes(root.scenario) && !view.editing) Qt.exit(2)
+      else view.grabToImage(result => Qt.exit(result.saveToFile(root.trial[4]) ? 0 : 1))
+    }
+  }
+}
+QML
+for spec in '375 667 READY phone Video' '375 667 READY phone-swipe Swipe' '667 375 READY phone-landscape Video' \
+    '320 568 READY narrow Browser' '568 320 READY narrow-landscape Browser' '402 874 READY portrait Home' \
+    '844 390 READY landscape SwipeVideo' '375 667 READY keyboard Editor' '375 667 READY search Search' \
+    '375 667 READY pin PIN' '375 667 UNPAIRED setup Home' '667 375 UNPAIRED setup-landscape Home' \
+    '320 568 UNPAIRED pair-small Pair' '667 375 UNPAIRED pair-landscape Pair' \
+    '375 667 UNPAIRED pair-error PairError' '375 667 UNPAIRED manual Guide' \
+    '320 568 OFFLINE offline Home' '800 1280 READY tablet Paused' '1024 600 READY laptop-short Browser' \
+    '1024 480 READY laptop-wide Browser' '1280 720 READY laptop Video' '1920 1080 READY desktop Paused' \
+    '1920 1080 READY desktop-options Options' '1920 1080 UNTRUSTED untrusted Home'; do
+  read -r w h status name scenario <<< "$spec"
+  env -i HOME="$d/home" PATH=/usr/bin:/bin XDG_RUNTIME_DIR="$d/runtime" LC_ALL=C.UTF-8 \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$d/runtime/no-bus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$d/runtime/no-system" \
+    QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software timeout 6 /usr/lib/qt6/bin/qml \
+      "$d/Preview.qml" -- "$scenario" "$w" "$h" "$status" "$out/$name.png"
+done

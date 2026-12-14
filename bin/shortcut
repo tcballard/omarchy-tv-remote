@@ -1,0 +1,39 @@
+#!/bin/bash
+# Optional app-grid shortcut for the current user. Existing custom launchers win.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+mode=${1:-install}
+if [[ $EUID == 0 || $# -gt 1 || ! $mode =~ ^(install|remove)$ ]]; then
+  echo 'Use bin/shortcut [install|remove] as the desktop user.' >&2
+  exit 2
+fi
+id=io.github.tcballard.tvremote
+base=${XDG_DATA_HOME:-$HOME/.local/share}
+[[ $base == /* && $(realpath -m -- "$base") == "$base" ]] || { echo 'Expected an absolute data directory without links.' >&2; exit 1; }
+assets=(tvremote.svg tvremote.desktop)
+paths=("$base/icons/hicolor/scalable/apps/$id.svg" "$base/applications/$id.desktop")
+for i in 0 1; do
+  path=${paths[i]}
+  if [[ $(realpath -m -- "$path") != "$path" || -L $path ]] ||
+     { [[ -e $path ]] && { [[ ! -f $path || ! -O $path ]] || ! cmp -s "${assets[i]}" "$path"; }; }; then
+    echo 'A launcher or icon already exists with custom content or a link. Left it in place.' >&2
+    exit 1
+  fi
+done
+if [[ $mode == remove ]]; then
+  rm -f -- "${paths[1]}" "${paths[0]}"
+  exit 0
+fi
+for i in 0 1; do
+  path=${paths[i]}
+  [[ ! -e $path ]] || continue
+  mkdir -p -- "${path%/*}"
+  tmp=$(mktemp "${path%/*}/.tvremote.XXXXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  install -m 644 "${assets[i]}" "$tmp"
+  ln -T -- "$tmp" "$path"
+  rm -f -- "$tmp"
+  trap - EXIT
+done
+echo 'Omarchy TV Remote is available in the application launcher.'

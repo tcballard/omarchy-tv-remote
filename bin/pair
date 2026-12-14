@@ -1,0 +1,420 @@
+#!/usr/bin/python3 -IB
+"""Pair independent Omarchy TV controllers. Exchange only verified public keys."""
+import argparse
+import base64
+import binascii
+import fcntl
+import hashlib
+import ipaddress
+import os
+from pathlib import Path
+import pwd
+import re
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+
+RECEIVER = Path(__file__).resolve().parents[1]/'libexec/aarch64/receive'
+TV_KEY = Path('/etc/ssh/ssh_host_ed25519_key.pub')
+TAG = b' omarchy-tv-navigation-v1'
+COMMAND = b'~/.config/omarchy-tv-remote/receive'
+LIMIT = 1024 * 1024
+LAN = tuple(map(ipaddress.ip_network, ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
+PREFIX = b'\0\0\0\x0bssh-ed25519\0\0\0\x20'
+
+
+def require(ok, error):
+    if not ok:
+        raise ValueError(error)
+
+
+def account(user):
+    require(re.fullmatch('[a-z_][a-z0-9_-]{0,31}', user) and user != 'root',
+            'Use a non-root TV login with lowercase letters, digits, underscores or hyphens.')
+    return user
+
+
+def check_tv(machine, compatible, model, device, mounts):
+    require(machine == 'aarch64' and b'apple,j42d' in compatible.split(b'\0')
+            and model.rstrip(b'\0') == b'Apple TV HD', 'Run this command on the Apple TV HD.')
+    number = f'{os.major(device)}:{os.minor(device)}'
+    root = disk = False
+    for line in mounts.splitlines():
+        fields, _, source = line.partition(' - ')
+        fields, source = fields.split(), source.split()
+        if len(fields) < 6 or len(source) < 2:
+            continue
+        if fields[4] == '/':
+            root = (fields[2] == number and fields[3] == '/' and 'rw' in fields[5].split(',')
+                    and re.fullmatch(r'/dev/nbd[0-9]+p[1-9][0-9]*', source[1]))
+        if fields[4] == '/dev/usb-ffs/disk':
+            disk = source[:2] == ['functionfs', 'disk']
+    require(root and disk, 'An Orchard USB-backed TV root is required. Native storage is excluded.')
+
+
+def directory(path, device, *, create=False, private=False):
+    if create:
+        path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and info.st_dev == device
+            and not info.st_mode & (0o077 if private else 0o022),
+            'Check the pairing directory owner, permissions and filesystem. Links are not supported.')
+
+
+def desktop(tv):
+    uid = os.getuid()
+    require(uid == os.geteuid() != 0, 'Run as the desktop user without sudo.')
+    home = Path.home()
+    require(home.is_absolute() and home == home.resolve(strict=True), 'Unexpected home directory.')
+    if tv:
+        device = Path('/').stat().st_dev
+        try:
+            check_tv(os.uname().machine, Path('/proc/device-tree/compatible').read_bytes(),
+                     Path('/proc/device-tree/model').read_bytes(), device, Path('/proc/self/mountinfo').read_text())
+        except OSError:
+            raise ValueError('Cannot verify an Orchard USB-backed Apple TV HD.') from None
+        profile = pwd.getpwuid(uid)
+        account(profile.pw_name)
+        require(home == Path(profile.pw_dir), 'Use the TV desktop account and its own home directory.')
+    else:
+        device = home.stat().st_dev
+    directory(home, device)
+    return home, device
+
+
+def read(path, limit=16384, *, optional=False, external=False, private=False):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if optional:
+            return None
+        raise ValueError('Required file missing. Check the input path and pairing setup.') from None
+    require(stat.S_ISREG(info.st_mode), 'Expected a regular file without links.')
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as src:
+        meta = os.fstat(src.fileno())
+        require(os.path.samestat(info, meta) and meta.st_nlink == 1 and meta.st_size <= limit
+                and (meta.st_uid == os.getuid() or (external and meta.st_uid == 0))
+                and not meta.st_mode & (0o7077 if private else 0o7022)
+                and (external or meta.st_dev == path.parent.stat().st_dev),
+                'Unsafe file owner, permissions, size or link. Review the pairing files.')
+        data = src.read(limit + 1)
+        require(len(data) == meta.st_size, 'File changed while reading.')
+        return data
+
+
+def put(path, data, previous=None, mode=0o600):
+    """Never overwrite a new file or an edit made during staging."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        temp = Path(out.name)
+        try:
+            os.fchmod(out.fileno(), mode)
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+            if previous is None:
+                os.link(temp, path)
+            else:
+                require(read(path, LIMIT) == previous, 'Concurrent edit. Check the pairing files before retrying.')
+                os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def key(line):
+    fields = line.split()
+    require(len(line.splitlines()) == 1 and len(fields) >= 2 and fields[0] == b'ssh-ed25519'
+            and b'\0' not in line, 'Expected one Ed25519 public key.')
+    try:
+        blob = base64.b64decode(fields[1], validate=True)
+    except binascii.Error:
+        raise ValueError('Invalid Ed25519 public key.') from None
+    require(blob.startswith(PREFIX) and len(blob) == len(PREFIX)+32 and base64.b64encode(blob) == fields[1],
+            'Invalid Ed25519 public key.')
+    return b'ssh-ed25519 ' + fields[1]
+
+
+def fingerprint(public):
+    blob = base64.b64decode(public.split()[1])
+    return 'SHA256:' + base64.b64encode(hashlib.sha256(blob).digest()).rstrip(b'=').decode('ascii')
+
+
+def keygen(*args):
+    return subprocess.run(['/usr/bin/ssh-keygen', *args], check=True, timeout=15,
+                          env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'SSH_ASKPASS_REQUIRE': 'never'},
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+
+
+def identity_key(config, *, create):
+    identity, public = config/'id_ed25519', config/'id_ed25519.pub'
+    saved = read(public, optional=True)
+    if not os.path.lexists(identity):
+        require(create, 'Create a controller request before connecting.')
+        require(saved is None, 'Public key exists without its identity. Restore the original pair.')
+        with tempfile.TemporaryDirectory(dir=config) as temp:
+            generated = Path(temp)/identity.name
+            keygen('-q', '-t', 'ed25519', '-C', 'OmarchyTVController', '-N', '', '-f', generated)
+            os.chmod(generated, 0o600)
+            os.link(generated, identity)
+    meta = identity.lstat()
+    require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and meta.st_nlink == 1
+            and stat.S_IMODE(meta.st_mode) == 0o600 and 0 < meta.st_size <= 16384,
+            'Expected a private controller identity owned by this account with mode 0600.')
+    result = key(keygen('-y', '-P', '', '-f', identity))
+    require(saved is None or key(saved) == result, 'Mismatched identity. Restore the original key pair.')
+    if saved is None and create:
+        put(public, result + b'\n')
+    return result
+
+
+def address(value):
+    try:
+        ip = ipaddress.IPv4Address(value)
+    except ipaddress.AddressValueError:
+        ip = None
+    require(ip and any(ip in subnet for subnet in LAN), 'Use an RFC 1918 private IPv4 address.')
+    return str(ip)
+
+
+def invitation(host, user, public):
+    """Public connection details. Transfer only over a trusted channel."""
+    return f'omarchy-tv-v1 {account(user)}@{address(host)} {key(public).decode("ascii")}'
+
+
+def accept_invitation(config, data):
+    # Only a public record crosses the pipe. Never evaluate the text.
+    result = re.fullmatch(rb'omarchy-tv-v1 ([a-z_][a-z0-9_-]{0,31})@([0-9.]{7,15}) '
+                          rb'(ssh-ed25519 [A-Za-z0-9+/]{68})\r?\n?', data)
+    require(result, 'Expected a public connection reply from the TV.')
+    login, host, record = result.groups()
+    host = address(host.decode('ascii'))
+    login = account(login.decode('ascii'))
+    public = key(record)
+    require(os.path.lexists(config/'id_ed25519'), 'Create a controller request before connecting.')
+    pin(config, host, public, login)
+
+
+def pin(config, host, public, user):
+    if os.path.lexists(config/'id_ed25519') or os.path.lexists(config/'id_ed25519.pub'):
+        require(identity_key(config, create=False) != public, 'The TV and controller need independent keys.')
+    hosts, target, login = (config/name for name in ('known_hosts', 'host', 'user'))
+    old_pin = read(hosts, optional=True)
+    old_host = read(target, optional=True)
+    old_user = read(login, optional=True)
+    if old_pin is not None:
+        fields = old_pin.split(maxsplit=1)
+        require(len(old_pin.splitlines()) == 1 and len(fields) == 2 and fields[0] == b'omarchy-tv'
+                and key(fields[1]) == public, 'TV key differs. Verify it independently and keep the existing pin.')
+    if old_host is not None:
+        require(old_pin is not None, 'Missing TV pin. Restore the existing known_hosts file first.')
+        address(old_host.removesuffix(b'\n').decode('ascii'))
+    current = 'tablet' if old_user is None else account(old_user.removesuffix(b'\n').decode('ascii'))
+    new_host = (address(host) + '\n').encode()
+    selected = account(user) if user is not None else current
+    new_user = old_user if old_user is not None and selected == current else (selected + '\n').encode()
+    if old_pin is None:
+        put(hosts, b'omarchy-tv ' + public + b'\n')
+    # Publish the host last. When changing both fields, disconnect the old
+    # endpoint first so an interruption cannot select the wrong account.
+    if old_host is not None and old_host != new_host and new_user != old_user:
+        with tempfile.TemporaryDirectory(dir=config) as temp:
+            held = Path(temp)/'host'
+            require(read(target) == old_host, 'Concurrent host change. Retry after reviewing the pin.')
+            os.replace(target, held)
+            try:
+                put(login, new_user, old_user)
+                put(target, new_host)
+            except BaseException:
+                if not os.path.lexists(target):
+                    if read(login, optional=True) == new_user:
+                        if old_user is None:
+                            login.unlink()
+                        else:
+                            put(login, old_user, new_user)
+                    if read(login, optional=True) == old_user:
+                        os.link(held, target)
+                raise
+    else:
+        if old_user != new_user:
+            put(login, new_user, old_user)
+        if old_host != new_host:
+            put(target, new_host, old_host)
+
+
+def authorization(public, *, legacy=False, previous=False):
+    prefix = b'/usr/bin/python3 -IB ' if legacy else b''
+    # The previous options remain valid for existing controllers. Newly
+    # authorized keys also block user rc files via OpenSSH's restrict option.
+    restrictions = (b'no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty,'
+                    if previous or legacy else b'restrict,')
+    options = restrictions + b'command="' + prefix + COMMAND + b'" '
+    return options + public + TAG + b'\n'
+
+
+def managed_entries(data):
+    require(b'\0' not in data, 'Invalid authorized_keys file.')
+    managed = {}
+    for row in data.splitlines(keepends=True):
+        if TAG.strip() not in row and COMMAND[1:] not in row:
+            continue
+        fields = row.split()
+        require(len(fields) >= 4, 'Incomplete TV authorization. Review local edits first.')
+        public = key(b' '.join(fields[-3:-1]))
+        legacy = row == authorization(public, legacy=True)
+        require(legacy or row in (authorization(public), authorization(public, previous=True)),
+                'TV authorization has local edits. Review it first.')
+        require(public not in managed, 'Duplicate TV authorization. Review it first.')
+        managed[public] = (row, legacy)
+    return managed
+
+
+def receiver(path):
+    binary = read(path, 2**21, external=True)
+    message = 'Expected the production ARM64 TV receiver. Build it first or supply --receiver.'
+    require(1024 < len(binary) and binary.startswith(b'\x7fELF\x02\x01\x01')
+            and all(marker in binary for marker in (b'apple,j42d', b'/dev/uinput', b'tv-remote-v2',
+                                                   b'org.omarchy.StreamHub.Web'))
+            and not any(marker in binary for marker in (b'--test-transport', b'--probe')), message)
+    kind, machine, version, entry, table = struct.unpack_from('<HHIQQ', binary, 16)
+    header, stride, count = struct.unpack_from('<HHH', binary, 52)
+    require(kind in (2, 3) and machine == 183 and version == 1 and header == 64 and stride == 56
+            and 0 < count <= 128 and 64 <= table and table + stride*count <= len(binary), message)
+    loader = executable = False
+    for index in range(count):
+        segment, flags, offset, address, _, size, memory, _ = struct.unpack_from(
+            '<IIQQQQQQ', binary, table + index*stride)
+        require(offset + size <= len(binary), message)
+        if segment == 3:
+            loader = binary[offset:offset+size] == b'/lib/ld-linux-aarch64.so.1\0'
+        if segment == 1 and flags & 1 and size <= memory and address <= entry < address + size:
+            executable = True
+    require(loader and executable, message)
+    return binary
+
+
+def tv_access(home, device, config, action, public=None, source=None):
+    ssh = home/'.ssh'
+    if action == 'allow' or os.path.lexists(ssh):
+        directory(ssh, device, create=action == 'allow')
+    path = ssh/'authorized_keys'
+    original = read(path, LIMIT, optional=True, private=True)
+    data = original or b''
+    managed = managed_entries(data)
+    if action == 'list':
+        for label in sorted(map(fingerprint, managed)):
+            print(label)
+        return
+    if action == 'revoke':
+        require(public in managed, 'This controller has no managed authorization.')
+        remaining = data.replace(managed[public][0], b'', 1)
+        require(not any(public.split()[1] in row.split() for row in remaining.splitlines()),
+                'Another entry still grants this key access. Review duplicate authorizations. No changes made.')
+        put(path, remaining, original)
+        return
+    require(action == 'allow', 'Unsupported TV operation.')
+    require(not any(legacy for _, legacy in managed.values()),
+            'An older Python authorization exists. Use the paired updater before adding controllers.')
+    row = managed[public][0] if public in managed else authorization(public)
+    require(not any(public.split()[1] in other.split()
+                    for other in data.splitlines(keepends=True) if other != row),
+            'This key has another authorization. Use an independent controller identity.')
+    require(public in managed or len(row) + len(data) <= LIMIT, 'Authorization file full.')
+    binary = receiver(source)
+    target = config/'receive'
+    current = read(target, 2**21, optional=True)
+    if current is not None:
+        require(current == binary and target.stat().st_mode & 0o100,
+                'Receiver differs or is not executable. Use the paired updater and preserve the existing pair.')
+    else:
+        require(not managed, 'Receiver missing for an existing pair. Restore the matching receiver first.')
+        put(target, binary, mode=0o700)
+    if public not in managed:
+        try:
+            put(path, row + data, original)
+        except BaseException:
+            if current is None and read(path, LIMIT, optional=True) == original and read(target, 2**21) == binary:
+                target.unlink()
+            raise
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='action', required=True)
+    commands.add_parser('init', help='create or verify this controller identity and print its public key')
+    commands.add_parser('pin-stdin', help='accept one verified TV reply from standard input')
+    trust = commands.add_parser('pin', help='pin a verified TV public key and set the LAN or USB address')
+    trust.add_argument('address', metavar='ADDRESS')
+    trust.add_argument('public', type=Path, metavar='TV_PUBLIC_KEY_FILE')
+    trust.add_argument('--user', help='TV desktop login, initially tablet. Omit to retain a saved login.')
+    commands.add_parser('tv-key', help='on the TV, print only the existing public Ed25519 host key')
+    invite = commands.add_parser('invite', help='on the TV, print the public reply for a controller')
+    invite.add_argument('address', metavar='ADDRESS')
+    allow = commands.add_parser('allow', help='on the TV, add a restricted controller identity')
+    allow.add_argument('public', type=Path, metavar='CONTROLLER_PUBLIC_KEY_FILE',
+                       help='verified public key file, or - to read a single line from standard input')
+    allow.add_argument('--address', help='also print a public reply with this TV LAN or USB address')
+    allow.add_argument('--receiver', type=Path, default=RECEIVER,
+                       help='trusted ARM64 build, default libexec/aarch64/receive')
+    commands.add_parser('list', help='on the TV, list managed controller SHA256 fingerprints')
+    revoke = commands.add_parser('revoke', help='on the TV, remove only this controller authorization')
+    revoke.add_argument('public', type=Path, metavar='CONTROLLER_PUBLIC_KEY_FILE')
+    args = parser.parse_args(argv)
+    home, device = desktop(args.action not in ('init', 'pin', 'pin-stdin'))
+    if args.action == 'tv-key':
+        print(key(read(TV_KEY, external=True)).decode('ascii'))
+        return
+    reply = None
+    if args.action == 'invite' or (args.action == 'allow' and args.address is not None):
+        reply = invitation(args.address, pwd.getpwuid(os.getuid()).pw_name, read(TV_KEY, external=True))
+        if args.action == 'invite':
+            print(reply)
+            return
+    public = None
+    if hasattr(args, 'public'):
+        if args.action == 'allow' and args.public == Path('-'):
+            if sys.stdin.isatty():
+                print('Paste the approved controller public key and press Return.', file=sys.stderr)
+            request = sys.stdin.buffer.readline(4097)
+            require(len(request) <= 4096, 'Expected one controller public key.')
+            public = key(request)
+        else:
+            public = key(read(args.public, external=True))
+        if args.action == 'allow':
+            require(public != key(read(TV_KEY, external=True)), 'Use an independent controller key.')
+    config = home/'.config/omarchy-tv-remote'
+    create = args.action in ('init', 'pin', 'allow')
+    for folder in (config.parent, config):
+        if create or os.path.lexists(folder):
+            directory(folder, device, create=create, private=folder == config)
+    lock = os.open(config if config.exists() else home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.action == 'init':
+            print(identity_key(config, create=True).decode('ascii'))
+        elif args.action == 'pin-stdin':
+            accept_invitation(config, sys.stdin.buffer.readline(257))
+        elif args.action == 'pin':
+            pin(config, args.address, public, args.user)
+        else:
+            tv_access(home, device, config, args.action, public, getattr(args, 'receiver', None))
+            if reply:
+                print(reply)
+    finally:
+        os.close(lock)
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    try:
+        main()
+    except BlockingIOError:
+        raise SystemExit('Pairing is busy. Retry shortly.') from None
+    except (subprocess.SubprocessError, FileNotFoundError):
+        raise SystemExit('Check ssh-keygen and the existing key pair. No identity can be replaced automatically.') from None
+    except (OSError, KeyError):
+        raise SystemExit('Check access to the local pairing files and the device identity.') from None
+    except UnicodeError:
+        raise SystemExit('Invalid text in the saved pairing files. Review the original configuration.') from None
+    except ValueError as error:
+        raise SystemExit(str(error)) from None

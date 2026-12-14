@@ -1,0 +1,32 @@
+name: Test
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install Git
+        run: pacman -Syu --needed --noconfirm git
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the compiler and test dependencies
+        run: |
+          pacman -S --needed --noconfirm \
+            base-devel dbus desktop-file-utils glib2 json-c libpulse openssh python \
+            qt6-base qt6-declarative qt6-svg ttf-dejavu
+          useradd -m tester
+          chown -R tester .
+      - name: Validate the release payload, pairing and responsive layouts
+        run: su tester -c 'LC_ALL=C.UTF-8 tests/run-offline'
+      - name: Build and test the controller and receiver with synthetic transports
+        run: su tester -c 'LC_ALL=C.UTF-8 BUILD_JOBS=2 tests/run-native portable'

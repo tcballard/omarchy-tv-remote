@@ -1,0 +1,18 @@
+#!/bin/sh
+# The shell is replaced, leaving just one native bridge per visible panel.
+set -eu
+case "$(/usr/bin/uname -m)" in
+    aarch64|arm64) arch=aarch64 ;;
+    x86_64|amd64) arch=x86_64 ;;
+    *) printf 'ERROR\n'; exit 1 ;;
+esac
+case $0 in
+    */*) dir=${0%/*} ;;
+    *) printf 'ERROR\n'; exit 1 ;;
+esac
+bridge="$dir/../libexec/$arch/tv-link"
+if [ ! -x "$bridge" ] || [ -L "$bridge" ]; then
+    printf 'ERROR\n'
+    exit 1
+fi
+exec "$bridge" "$@"

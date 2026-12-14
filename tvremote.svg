@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="128" height="128">
+  <title>Omarchy TV Remote</title>
+  <path fill="#7aa2f7" d="M28 48h8v7h10v4H18v-4h10z"/>
+  <rect x="2" y="6" width="60" height="45" fill="#7aa2f7"/>
+  <rect x="6" y="10" width="52" height="37" fill="#13141c"/>
+  <g transform="translate(17 13.5) scale(.025)"><path clip-rule="evenodd" d="m1200 1200h-480v-80h400v-1040h-479.996v160h-400v720h720v-720h-80v-80h159.996v880h-400v160h-640v-1200h1200zm-1120-80h480v-80h-400l.004-400h-80.004zm0-560h80.004v-400h400v-80h-480.004z" fill="#c0caf5" fill-rule="evenodd"/></g>
+</svg>

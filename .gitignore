@@ -1,0 +1,11 @@
+/build/
+/preview/
+*.pyc
+__pycache__/
+.env
+*.log
+*.key
+*.pem
+id_ed25519*
+known_hosts
+authorized_keys

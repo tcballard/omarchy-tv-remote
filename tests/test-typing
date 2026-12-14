@@ -1,0 +1,54 @@
+#!/bin/bash
+# Send a synthetic UTF-8 draft from the native text helper to the real QML
+# editor. The virtual keyboard is confined to a disposable headless seat.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+seat_size=375x667
+source tests/ui-seat
+cat >"$work/config/Input.qml" <<'QML'
+import QtQuick
+import QtQuick.Window
+Window {
+  id:host
+  visible:true
+  width:375;height:667
+  QtObject { id:strings;function t(key) { return key } }
+  Timer {interval:8000;running:true;onTriggered:Qt.exit(1)}
+  Timer {
+    interval:25;running:true;repeat:true
+    onTriggered: {
+      if (!view.editing || host.activeFocusItem?.objectName!=="draft") return
+      // A single pixel of the empty editor is a compositor-ready signal,
+      // independent of the Qt logging rules. Never capture the typed draft.
+      if (view.grabToImage(result => {
+        if (!result.saveToFile(Qt.application.arguments.slice(-1)[0])) Qt.exit(4)
+      }, Qt.size(1,1))) stop()
+    }
+  }
+  Remote {
+    id:view; anchors.fill:parent; catalog:strings; linkState:"READY"; motion:0
+    inputMode:"search"
+    Component.onCompleted:inputGrant="aabbccddeeff"
+    onSendText:(value,submit) => Qt.exit(submit && value==="Café 夢 & Mars!" ? 0 : 2)
+    onSendKey:Qt.exit(3)
+  }
+}
+QML
+cat >"$work/type.cpp" <<'CPP'
+#include "receiver.h"
+int main() { return tvremote::sendText("Café 夢 & Mars!", true, false) ? 0 : 1; }
+CPP
+read -r -a glib <<<"$(pkg-config --cflags --libs glib-2.0)"
+"${private[@]}" g++ -std=c++17 -O1 -I native native/io.cpp "$work/type.cpp" "${glib[@]}" -o "$work/type"
+"${private[@]}" timeout -k 1 12 /usr/lib/qt6/bin/qml "$work/config/Input.qml" -- "$work/ready.png" >"$work/qt.log" 2>&1 &
+app=$!
+for _ in {1..100}; do
+  [[ -s "$work/ready.png" ]] && break
+  kill -0 "$app" 2>/dev/null || break
+  sleep .05
+done
+[[ -s "$work/ready.png" ]] || { echo 'Private editor not ready' >&2; exit 1; }
+"${private[@]}" timeout -k 1 5 "$work/type"
+wait "$app" || { echo 'Private Unicode input test failed' >&2; exit 1; }
+unset app
+echo 'Native Unicode, spaces, punctuation and Return reached the private remote editor'

@@ -1,0 +1,50 @@
+#!/bin/bash
+# Source from the UI integration tests. The process environment is rebuilt
+# before starting any compositor, client or bus. Never inherit a real seat.
+set -euo pipefail
+umask 077
+work=$(mktemp -d /tmp/omarchy-tv-ui.XXXXXXXX)
+cleanup_seat() {
+  for child in "${app:-}" "${wm:-}"; do
+    if [[ -n $child ]]; then kill "$child" 2>/dev/null || :; wait "$child" || :; fi
+  done
+  rm -rf -- "$work"
+}
+trap cleanup_seat EXIT
+mkdir -p "$work/config/bin" "$work/home" "$work/runtime"
+private=(/usr/bin/env -i HOME="$work/home" XDG_RUNTIME_DIR="$work/runtime"
+  PATH=/usr/bin:/bin LC_ALL=C.UTF-8 OMARCHY_PATH=/usr/share/omarchy
+  XDG_CONFIG_HOME="$work/home/.config" XDG_CACHE_HOME="$work/home/.cache"
+  XDG_DATA_HOME="$work/home/.local/share" XDG_STATE_HOME="$work/home/.local/state"
+  DBUS_SESSION_BUS_ADDRESS="unix:path=$work/runtime/no-bus"
+  DBUS_SYSTEM_BUS_ADDRESS="unix:path=$work/runtime/no-system"
+  PULSE_SERVER="unix:$work/runtime/no-pulse" QT_QPA_PLATFORM=wayland QT_QUICK_BACKEND=software
+  WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman)
+seat_size=${seat_size:-375x667}
+[[ $seat_size =~ ^[0-9]{3,4}x[0-9]{3,4}$ ]]
+printf 'output * mode %s\nxwayland disable\ndefault_border none\n' "$seat_size" > "$work/sway.conf"
+"${private[@]}" sway -c "$work/sway.conf" >"$work/sway.log" 2>&1 &
+wm=$!
+seat=
+for _ in {1..100}; do
+  for sock in "$work"/runtime/wayland-*; do
+    if [[ -S "$sock" ]]; then seat=${sock##*/}; break 2; fi
+  done
+  kill -0 "$wm" 2>/dev/null || break
+  sleep .05
+done
+if [[ -z $seat ]]; then tail -10 "$work/sway.log"; exit 1; fi
+private+=(WAYLAND_DISPLAY="$seat")
+cp Remote.qml RemoteButton.qml RemoteLayout.qml GesturePad.qml Glyph.qml PairPanel.qml "$work/config/"
+# The private bus has no activation directories.
+cat >"$work/bus.conf" <<BUS
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=$work/runtime</listen>
+  <policy context="default">
+    <allow own="*"/>
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+  </policy>
+</busconfig>
+BUS
