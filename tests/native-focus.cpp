@@ -218,6 +218,13 @@ static void windowChecks() {
     reset();
     fixture.windows = window(91, "streamhub", false) + window(92, "Org.Omarchy.Streamhub-IPLAYER") + sync5;
     CHECK(app() == "org.omarchy.streamhub-iplayer");
+    fixture.windows = window(91, "org.omarchy.streamhub-custom-fixture-7") + sync5;
+    CHECK(app() == "org.omarchy.streamhub-custom-fixture-7");
+    for (const auto *id : {"Org.omarchy.streamhub-custom-fixture-7", "org.omarchy.streamhub-Custom-fixture",
+                           "org.omarchy.streamhub-custom-fiXture-7"}) {
+        fixture.windows = window(91, id) + sync5;
+        CHECK(app().empty());
+    }
     fixture.windows = window(91, "streamhub") + window(92, "firefox") + sync5;
     CHECK(app().empty());
     fixture.windows = window(91, "streamhub") + frame(91,6,{}) + window(92, "firefox") + sync5;

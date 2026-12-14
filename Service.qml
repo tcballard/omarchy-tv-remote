@@ -227,7 +227,7 @@ Item {
   IpcHandler {
     target: "tvremote"
     // Read the version from the loaded service, even if its manifest has just changed.
-    function runtimeVersion(): string { return "0.8.0" }
+    function runtimeVersion(): string { return "0.8.1" }
     function status(): string { return root.statusRemote() }
     function toggle(): string { return root.toggleRemote() }
     function open(): string { return root.openRemote() }

@@ -100,7 +100,7 @@ class Pair(unittest.TestCase):
             self.invoke(*args)
 
     def test_help_is_local(self):
-        for item in ([], ['pin'], ['allow'], ['list'], ['tv-key'], ['init'], ['revoke'], ['invite'], ['pin-stdin']):
+        for item in ([], ['pin'], ['allow'], ['list'], ['tv-key'], ['init'], ['revoke'], ['invite'], ['pin-stdin'], ['receiver-update']):
             with self.assertRaises(SystemExit) as status:
                 self.invoke(*item, '--help')
             self.assertEqual(status.exception.code, 0)
@@ -341,6 +341,51 @@ class Pair(unittest.TestCase):
             self.deny('revoke', self.one)
             self.assertEqual(self.auth.read_bytes(), data)
             self.assertFalse(self.receiver.exists())
+
+    def test_native_update_keeps_pairings(self):
+        self.assertEqual(hashlib.sha256(packaged_receiver.read_bytes()).hexdigest(), api['RECEIVER_DIGEST'])
+        self.deny('receiver-update', '--apply')
+        self.invoke('allow', self.one)
+        self.invoke('allow', self.two)
+        auth = self.auth.read_bytes()
+        old = self.receiver.read_bytes()
+        previous = hashlib.sha256(old).hexdigest()
+        args = ('receiver-update', '--apply')
+        self.deny(*args)  # the synthetic bundle is not an approved release
+        with patch.dict(api, PREVIOUS_RECEIVERS={previous}, RECEIVER=packaged_receiver):
+            self.invoke('receiver-update', '--check')
+            self.assertEqual(list(self.config.iterdir()), [self.receiver])
+            self.assertEqual(self.receiver.read_bytes(), old)
+            self.deny('receiver-update', '--rollback')
+            self.invoke(*args)
+            saved = self.config/('receive.before-' + api['RECEIVER_DIGEST'])
+            self.assertEqual(old, saved.read_bytes())
+            self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+            self.assertEqual(self.receiver.read_bytes(), packaged_receiver.read_bytes())
+            ino = self.receiver.stat().st_ino
+            self.invoke(*args)
+            self.assertEqual(self.receiver.stat().st_ino, ino)
+            self.invoke('receiver-update', '--rollback')
+            self.assertEqual(self.receiver.read_bytes(), old)
+            self.deny('receiver-update', '--rollback')
+            self.invoke(*args)
+            saved.write_bytes(b'edited backup')
+            self.deny('receiver-update', '--rollback')
+            self.assertEqual(self.receiver.read_bytes(), packaged_receiver.read_bytes())
+            self.receiver.write_bytes(old)
+            self.deny(*args)
+            saved.unlink()
+            saved.symlink_to(self.auth)
+            self.deny(*args)
+            saved.unlink()
+            self.receiver.write_bytes(old+b'edited')
+            self.deny(*args)
+            self.assertEqual(self.receiver.read_bytes(), old+b'edited')
+            self.assertEqual(self.auth.read_bytes(), auth)
+            self.receiver.write_bytes(old)
+            self.auth.write_bytes(api['authorization'](public(1), legacy=True))
+            self.deny(*args)
+            self.assertEqual(self.receiver.read_bytes(), old)
 
     def test_reject_bad_public_key_or_receiver(self):
         for value in (b'', public(1)+b'\n'+public(2), b'ssh-ed25519 invalid', b'ssh-rsa foo',

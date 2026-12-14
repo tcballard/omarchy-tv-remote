@@ -28,6 +28,7 @@ using Clock = std::chrono::steady_clock;
 constexpr auto youtube = "org.omarchy.streamhub-youtube";
 constexpr auto iplayer = "org.omarchy.streamhub-iplayer";
 constexpr auto netflix = "org.omarchy.streamhub-netflix";
+constexpr auto custom = "org.omarchy.streamhub-custom-fixture-7";
 constexpr auto encoded = "Caf%C3%A9%20%F0%9F%8E%A5%20%26%20%27%25%27";
 constexpr auto decoded = "Café 🎥 & '%'";
 std::string runtime, palette, visible;
@@ -47,7 +48,7 @@ struct Status {
     std::optional<uint32_t> controls;
     std::string sink = "None";
     bool locked = false, canType = true, allowEdit = true;
-    std::string handoff;
+    std::string handoff, webPeer;
     bool holdAudio = false;
     unsigned audioReads = 0;
     bool holdControl = false, controlStarted = false;
@@ -224,7 +225,7 @@ Media snapshot(const std::string &app) {
         state.handoff.clear();
     }
     const bool inactive = isNative(app) && state.controls && !(*state.controls & 1);
-    return {inactive ? "" : app, state.session, state.controls};
+    return {inactive ? "" : app, state.session, state.controls, state.webPeer};
 }
 bool edit(uint32_t session, bool active) {
     std::lock_guard guard(lock);
@@ -272,6 +273,18 @@ std::string repeat(const std::string &text, int count) {
 }
 
 void boundaries() {
+    setup("custom Web ID grammar", "");
+    const std::string prefix = "org.omarchy.streamhub-custom-";
+    for (const auto &id : {std::string(custom), prefix + "0", prefix + std::string(41, 'a')}) {
+        CHECK(isWeb(id) && isCustomWeb(id) && !isNative(id));
+        CHECK(std::string_view(context(id)) == "Browser");
+    }
+    for (const auto &id : {prefix, prefix + "-bad", prefix + "bad-", prefix + "a--b",
+                           prefix + "UPPER", prefix + "a.b", prefix + "a_b", prefix + "a/b",
+                           prefix + "é", prefix + std::string("a\0b", 3), prefix + std::string(42, 'a'),
+                           "other." + prefix + "a", std::string("org.omarchy.streamhub-unlisted")}) {
+        CHECK(!isWeb(id) && !eligible(id) && std::string_view(context(id)) == "Home");
+    }
     setup("decode boundaries", "");
     CHECK(decodeText(encoded) == decoded);
     CHECK(decodeText("Aa00_-.!~*'()%2B%3d") == "Aa00_-.!~*'()+=");
@@ -407,6 +420,22 @@ void actions() {
     state.handoff = netflix;
     send("BrowserBack");
     CHECK(!events.readable(0));
+    setup("custom Web requires an owner and capabilities", custom, 7, 39);
+    for (auto verb : {"Play", "BrowserBack", "BrowserForward", "Refresh"}) send(verb);
+    CHECK(!events.readable(0));
+    state.webPeer = "first";
+    state.controls.reset();
+    send("Refresh");
+    CHECK(!events.readable(0));
+    state.controls = 37;
+    for (auto verb : {"Play", "BrowserBack", "BrowserForward", "Refresh", "Captions", "Rewind"}) send(verb);
+    events.key(KEY_PLAYPAUSE); events.key(KEY_FORWARD); events.key(KEY_F5);
+    state.handoff = "org.omarchy.streamhub-custom-other";
+    send("Play");
+    CHECK(calls.empty() && !events.readable(0));
+    state.webPeer.clear();
+    send("Back"); send("Right");
+    events.key(KEY_ESC); events.key(KEY_RIGHT);
     setup("native handoff", youtube, 0, 7);
     state.handoff = "firefox";
     send("Play");
@@ -655,6 +684,69 @@ void browserSearch() {
     CHECK(typed.empty());
 }
 
+void customWeb() {
+    setup("no grants for ownerless Web IDs", custom, 19, 35);
+    {
+        Session s;
+        s.expect("State Home None 0");
+    }
+    setup("no grant during foreground handoff", custom, 19, 35);
+    state.webPeer = "original";
+    state.handoff = "firefox";
+    {
+        Session s;
+        s.expect("State Home None 0");
+    }
+    setup("same custom ID and generation, new process", custom, 19, 35);
+    state.webPeer = "original";
+    Session s;
+    s.expect("State Browser None 35");
+    const auto old = s.grant(" masked");
+    s.send("Edit " + old + "\n");
+    s.barrier();
+    {
+        std::lock_guard guard(lock);
+        state.webPeer = "replacement";
+    }
+    s.send("Text " + old + " 1 late\n");
+    s.expect("Rejected");
+    s.expect("Keyboard off");
+    const auto current = s.grant(" masked");
+    CHECK(old != current);
+    s.send("Text " + old + " 1 stale\nEdit " + current + "\nText " + current + " 1 " + encoded + "\n");
+    s.expect("Rejected");
+    s.expect("Typed");
+    s.expect("Keyboard off");
+    const auto dismissed = s.grant("");
+    {
+        std::lock_guard guard(lock);
+        state.webPeer = "reconnected";
+    }
+    s.send("Up\n");
+    s.events.key(KEY_UP);
+    CHECK(s.grant(" masked") != dismissed);
+    s.finish();
+    CHECK(typed.size() == 1 && typed.front().value == decoded && typed.front().submit);
+    CHECK(!typed.front().pin && !typed.front().session && calls.empty());
+
+    setup("intentional masked manual entry, no search", custom, 0, 0);
+    state.webPeer = "original";
+    Session manual(false);
+    manual.expect("State Browser None");
+    const auto first = manual.grant("");
+    manual.send("Text " + first + " 1 unedited\n");
+    manual.expect("Rejected");
+    manual.expect("Keyboard off");
+    const auto token = manual.grant("");
+    manual.send("Edit " + token + "\nText " + token + " 0 " + encoded + "\n");
+    manual.expect("Typed");
+    manual.expect("Keyboard off");
+    manual.grant("");
+    manual.finish();
+    CHECK(typed.size() == 1 && typed.front().value == decoded && !typed.front().submit);
+    CHECK(!typed.front().pin && !typed.front().session && calls.empty());
+}
+
 void pinBoundaries() {
     setup("secure keypad rejects invalid or unlocked input", "");
     state.locked = true;
@@ -698,6 +790,7 @@ int main() {
     staleProbe();
     navigationDuringSearch();
     browserSearch();
+    customWeb();
     pinBoundaries();
     std::puts("PASS native receiver policy");
 }

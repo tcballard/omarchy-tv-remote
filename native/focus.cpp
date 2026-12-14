@@ -228,13 +228,16 @@ class Foreground {
             const size_t n = word(data.data());
             window.app.clear();
             if (n < 2 || n > 256 || padded(n) != data.size() - 4 || data[n+3] != '\0') return true;
-            for (unsigned char c : data.substr(4, n - 1)) {
+            const auto raw = data.substr(4, n - 1);
+            for (unsigned char c : raw) {
                 if (c < 32 || c > 126) {
                     window.app.clear();
                     break;
                 }
                 window.app += static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a'-'A') : c);
             }
+            // Legacy IDs are case-insensitive. Custom IDs must match WPE byte for byte.
+            if (window.app != raw && isCustomWeb(window.app)) window.app.clear();
         } else if (op == 4) { // state replaces the entire previous array
             if (data.size() < 4 || word(data.data()) != data.size() - 4) return false;
             window.active = false;

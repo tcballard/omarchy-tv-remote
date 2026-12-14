@@ -17,6 +17,12 @@ import sys
 import tempfile
 
 RECEIVER = Path(__file__).resolve().parents[1]/'libexec/aarch64/receive'
+# Reviewed native binaries, including the original unstripped Orchard release.
+PREVIOUS_RECEIVERS = {
+    '16e16e3ba00349fed81755299a002f105e27efe7c41507b324b4f25a49319ad8',  # 0.7.0
+    '0b05fb1cce9458574d0ca6fc18927c1049ec1ccccf485bc94ef99f3fd924f92f',  # 0.8.0
+}
+RECEIVER_DIGEST = '5b859a6a6b0c48d370497035da1234d8f1ca5c10f6f4c61f3318ade87a9a980d'
 TV_KEY = Path('/etc/ssh/ssh_host_ed25519_key.pub')
 TAG = b' omarchy-tv-navigation-v1'
 COMMAND = b'~/.config/omarchy-tv-remote/receive'
@@ -293,7 +299,53 @@ def receiver(path):
     return binary
 
 
-def tv_access(home, device, config, action, public=None, source=None):
+def update_receiver(config, operation):
+    """Explicit same-protocol upgrades only. Never change any authorization."""
+    def digest(binary):
+        return hashlib.sha256(binary).hexdigest()
+
+    def sync():
+        folder = os.open(config, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+
+    target = config/'receive'
+    backup = config/('receive.before-' + RECEIVER_DIGEST)
+    bundled = receiver(RECEIVER)
+    require(digest(bundled) == RECEIVER_DIGEST, 'Unexpected packaged receiver. Check the release.')
+    current = read(target, LIMIT, private=True)
+    require(stat.S_IMODE(target.stat().st_mode) == 0o700, 'Unexpected receiver permissions.')
+    saved = read(backup, LIMIT, optional=True, private=True)
+    if operation == 'rollback':
+        require(current == bundled and saved and digest(saved) in PREVIOUS_RECEIVERS,
+                'No matching native receiver update to restore.')
+        put(target, saved, current, mode=0o700)
+        sync()
+        print('Previous native receiver restored.')
+    else:
+        if current == bundled:
+            print('Native receiver already up to date.')
+            return
+        require(digest(current) in PREVIOUS_RECEIVERS,
+                'Unrecognized receiver. Keep the original paired upgrade path.')
+        require(saved is None or current == saved, 'Receiver backup differs. Keep it for recovery.')
+        if operation == 'check':
+            print('Verified compatible native receiver. No changes made.')
+            return
+        require(operation == 'apply', 'Choose an explicit receiver operation.')
+        if saved is None:
+            put(backup, current)
+        require(read(backup, LIMIT, private=True) == current, 'Receiver backup failed verification.')
+        # Persist the backup name before replacing the executable.
+        sync()
+        put(target, bundled, current, mode=0o700)
+        sync()
+        print('Native receiver updated. Reopen the controller to use it.')
+
+
+def tv_access(home, device, config, action, public=None, source=None, operation=None):
     ssh = home/'.ssh'
     if action == 'allow' or os.path.lexists(ssh):
         directory(ssh, device, create=action == 'allow')
@@ -301,6 +353,11 @@ def tv_access(home, device, config, action, public=None, source=None):
     original = read(path, LIMIT, optional=True, private=True)
     data = original or b''
     managed = managed_entries(data)
+    if action == 'receiver-update':
+        require(managed and not any(legacy for _, legacy in managed.values()),
+                'Only an existing native TV pairing can be upgraded independently.')
+        update_receiver(config, operation)
+        return
     if action == 'list':
         for label in sorted(map(fingerprint, managed)):
             print(label)
@@ -357,6 +414,10 @@ def main(argv=None):
     allow.add_argument('--receiver', type=Path, default=RECEIVER,
                        help='trusted ARM64 build, default libexec/aarch64/receive')
     commands.add_parser('list', help='on the TV, list managed controller SHA256 fingerprints')
+    update = commands.add_parser('receiver-update', help='on the TV, check or replace a reviewed native receiver')
+    choices = update.add_mutually_exclusive_group(required=True)
+    for option in ('check', 'apply', 'rollback'):
+        choices.add_argument('--' + option, dest='operation', action='store_const', const=option)
     revoke = commands.add_parser('revoke', help='on the TV, remove only this controller authorization')
     revoke.add_argument('public', type=Path, metavar='CONTROLLER_PUBLIC_KEY_FILE')
     args = parser.parse_args(argv)
@@ -397,7 +458,8 @@ def main(argv=None):
         elif args.action == 'pin':
             pin(config, args.address, public, args.user)
         else:
-            tv_access(home, device, config, args.action, public, getattr(args, 'receiver', None))
+            tv_access(home, device, config, args.action, public, getattr(args, 'receiver', None),
+                      getattr(args, 'operation', None))
             if reply:
                 print(reply)
     finally:

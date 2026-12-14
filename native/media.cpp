@@ -92,9 +92,9 @@ struct Request {
             G_VARIANT_TYPE(replyType), G_DBUS_CALL_FLAGS_NO_AUTO_START, timeout, nullptr, error);
     }
 
-    std::string owner() const {
+    std::string owner(const char *service = hub) const {
         g_autoptr(GVariant) reply = call(daemon, "/org/freedesktop/DBus", daemon,
-            "GetNameOwner", g_variant_new("(s)", hub), "(s)");
+            "GetNameOwner", g_variant_new("(s)", service), "(s)");
         if (!reply) return {};
         const char *name = nullptr;
         g_variant_get(reply, "(&s)", &name);
@@ -155,12 +155,18 @@ Media snapshot(const std::string &app) {
     const bool browser = isWeb(app);
     if (!browser && !isNative(app)) return {app, 0, std::nullopt};
     Request request(browser ? webMs : nativeMs);
+    // Custom services postdate the Web API. Pin GetAll to its unique owner
+    // and reject a handoff, all within the existing browser deadline.
+    const bool custom = isCustomWeb(app);
+    const auto owner = custom ? request.owner(web) : std::string{};
+    if (custom && owner.empty()) return unavailable();
+    const auto destination = custom ? owner.c_str() : (browser ? web : hub);
     g_autoptr(GError) error = nullptr;
-    g_autoptr(GVariant) reply = request.call(browser ? web : hub, browser ? webPath : hubPath,
+    g_autoptr(GVariant) reply = request.call(destination, browser ? webPath : hubPath,
         properties, "GetAll", g_variant_new("(s)", browser ? web : hubInterface), "(a{sv})", &error);
     if (!reply) {
-        if (browser && (busError(error, G_DBUS_ERROR_SERVICE_UNKNOWN) ||
-                        busError(error, G_DBUS_ERROR_NAME_HAS_NO_OWNER)))
+        if (browser && !custom && (busError(error, G_DBUS_ERROR_SERVICE_UNKNOWN) ||
+                                   busError(error, G_DBUS_ERROR_NAME_HAS_NO_OWNER)))
             return {app, 0, std::nullopt}; // Older browser has no bus name.
         if (!browser && (busError(error, G_DBUS_ERROR_UNKNOWN_INTERFACE) ||
                          busError(error, G_DBUS_ERROR_UNKNOWN_METHOD)))
@@ -191,6 +197,16 @@ Media snapshot(const std::string &app) {
     }
     if (browser) {
         if (!matched || !controls || (*controls & ~webMask)) return unavailable();
+        if (custom) {
+            if (!session || request.owner(web) != owner) return unavailable();
+            // Never carry an editor grant across a bus reconnect or a change
+            // of browser owner, even for the same ID and session number.
+            const auto guid = g_dbus_connection_get_guid(request.bus.get());
+            const auto client = g_dbus_connection_get_unique_name(request.bus.get());
+            if (!guid || !g_dbus_is_guid(guid) || !client || !g_dbus_is_unique_name(client))
+                return unavailable();
+            return {app, *session, controls, std::string(guid) + client + owner};
+        }
         return {app, session.value_or(0), controls};
     }
     if (!controls && !session) return legacyPlayer(request, app);

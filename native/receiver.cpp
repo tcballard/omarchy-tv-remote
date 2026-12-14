@@ -77,13 +77,17 @@ class Sampler {
         next.media = snapshot(app);
         if (isNative(app)) {
             if (next.media.session) next.candidate = app;
-        } else if (canType && (!isWeb(app) || next.media.app == app)) {
+        } else if (canType && (!isWeb(app) || next.media.matchesWeb(app))) {
             if (eligible(app)) next.candidate = app;
             else if (app.empty() && pinSession(runtime)) next.candidate = pinTarget;
         }
         if (checkAudio) {
             next.audio = audio();
             next.colors = theme(palette);
+        }
+        if (isCustomWeb(app) && (!next.media.matchesWeb(app) || unlockedApp(runtime) != app)) {
+            next.media = {"", 0, 0u};
+            next.candidate.clear();
         }
         return next;
     }
@@ -169,14 +173,14 @@ class Editor {
     const std::string &runtime;
     const KeyboardVisibility &keyboard;
     const bool extended;
-    std::string target, token, dismissed;
+    std::string target, token, dismissed, webPeer;
     bool editing = false, suppressed = false, reported = false, lastVisible = false;
     uint32_t session = 0;
 
     bool focused() const { return unlockedApp(runtime) == target; }
     bool stillWeb() const {
         const Media current = snapshot(target);
-        return current.app == target && current.session == session &&
+        return current.matchesWeb(target) && current.webPeer == webPeer && current.session == session &&
                current.controls.has_value() == reported && focused();
     }
     void stopEdit(bool restore) {
@@ -216,15 +220,17 @@ public:
         const auto &next = state.candidate;
         const bool web = isWeb(next) && state.media.controls.has_value();
         const bool visible = keyboard.visible();
-        if (target != next || session != state.media.session || reported != web) {
-            const bool keepHidden = suppressed && target == next && state.media.session;
-            stopEdit(target == next && !state.media.session);
+        const bool sameTarget = target == next && webPeer == state.media.webPeer;
+        if (!sameTarget || session != state.media.session || reported != web) {
+            const bool keepHidden = suppressed && sameTarget && state.media.session;
+            stopEdit(sameTarget && !state.media.session);
             suppressed = keepHidden;
             dismissed.clear();
             if (next.empty() && !token.empty() && !line("Keyboard off")) return false;
             token.clear();
         }
         target = next;
+        webPeer = state.media.webPeer;
         session = state.media.session;
         reported = web;
         hideKeyboard();

@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -IB
 """Validate the production payload without reading any pairing or touching input."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import runpy
@@ -36,12 +37,17 @@ def check(folder):
                        b'tv-remote-v2', b'omarchy-tv', b'ssh-ed25519'))
             assert all(token not in data for token in (b'libglib', b'libgio', b'/dev/uinput', b'bash -c'))
         else:
-            assert runpy.run_path(str(ROOT/'bin/pair'))['receiver'](prog) == data
+            pairing = runpy.run_path(str(ROOT/'bin/pair'))
+            assert pairing['receiver'](prog) == data
+            if folder.resolve() == (ROOT/'libexec').resolve():
+                assert hashlib.sha256(data).hexdigest() == pairing['RECEIVER_DIGEST']
         manifest += hashlib.sha256(data).hexdigest() + '  ' + name + '\n'
     assert (folder/'SHA256SUMS').read_text() == manifest
 
 
 def installed():
+    version = json.loads((ROOT/'manifest.json').read_text())['version']
+    assert 'function runtimeVersion(): string { return "' + version + '" }' in (ROOT/'Service.qml').read_text()
     with tempfile.TemporaryDirectory() as tmp:
         for option, expected in (('--ui-v2', b'UNPAIRED\n'), ('--test-transport', b'ERROR\n')):
             p = sp.run([ROOT/'bin/tv-link',option], env={'HOME':tmp,'PATH':'/usr/bin'},

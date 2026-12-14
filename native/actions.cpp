@@ -64,7 +64,7 @@ bool isNative(const std::string &app) {
 }
 
 bool isWeb(const std::string &app) {
-    if (app == "streamhub-wpe") return true;
+    if (app == "streamhub-wpe" || isCustomWeb(app)) return true;
     constexpr auto prefix = "org.omarchy.streamhub-"sv;
     constexpr std::string_view suffixes[]{"wpe", "iplayer", "netflix", "prime", "disney", "max",
                                           "appletv", "twitch", "paramount", "itvx", "plex", "jellyfin"};
@@ -109,7 +109,7 @@ bool dispatch(int fd, const std::string &runtime, std::string_view name) {
     if (isWeb(focused)) {
         const uint32_t required = name == "Play" ? 1 : name == "BrowserBack" ? 2 :
                                   name == "BrowserForward" ? 4 : 0;
-        if (media.app != focused || (media.controls && required && !(*media.controls & required)) ||
+        if (!media.matchesWeb(focused) || (media.controls && required && !(*media.controls & required)) ||
             unlockedApp(runtime) != focused) return true;
     } else if (isNative(focused)) {
         // Even a legacy PlaybackStatus lookup can span a focus change.

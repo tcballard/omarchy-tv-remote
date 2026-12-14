@@ -45,6 +45,19 @@ Revocation blocks new connections. Close any open session on that controller. Ot
 - If the existing forced command uses the old Python receiver, migrate that pair using its original matched updater and test it before adding another controller. The public installer never silently replaces that receiver or weakens a host pin.
 - For a manual plugin with this ID, use its platform's reversible migration tool where available. Otherwise close the panel, preserve the entire previous plugin outside the scanned plugins directory, rescan and install a clean copy. Keep your launcher, shell settings and pairing files. To undo this, move the new checkout aside, restore the original directory and reload the plugins. Never swap live USB disks to migrate a controller.
 
+## Custom StreamHub apps
+
+The 0.8.1 receiver adds browser controls and masked typing for custom StreamHub web apps. A different page may support different controls. The receiver checks the foreground app and the active browser session. Neither check identifies the page's origin. Verify the page on the TV before typing.
+
+On a verified USB-backed Omarchy TV, use the TV desktop account and the reviewed 0.8.1 checkout. Close all controllers first. Finish any earlier paired migration before updating the receiver separately. The laptop and phone must no longer rely on a paired installer that pins the old receiver. Keep the Orchard disk connected.
+
+```bash
+(cd libexec && sha256sum --check --quiet SHA256SUMS)
+bin/pair receiver-update --check
+```
+
+After a successful check, `bin/pair receiver-update --apply` backs up a recognized native 0.7.0 or 0.8.0 receiver and atomically replaces only that executable. Reopen the remote. Keep the backup in the private pairing directory. To restore the original executable, close the remote and run `bin/pair receiver-update --rollback` from the same checkout. Do that before reverting an earlier paired installation. These commands leave authorizations, host keys, pins and controller settings in place. Unknown builds and Python installations must use their original paired updater.
+
 ## Controller updates and rollback
 
 Close the panel. From the installed checkout, confirm that `git status --short` shows no local changes and record `git rev-parse HEAD` for rollback. Use the plugin manager on a desktop.

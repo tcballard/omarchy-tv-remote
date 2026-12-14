@@ -4,13 +4,35 @@
 #include <initializer_list>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace tvremote {
+
+// Match StreamHub's customId exactly. A syntactically valid window ID
+// alone grants neither browser controls nor text entry.
+inline bool isCustomWeb(std::string_view app) {
+    constexpr std::string_view prefix = "org.omarchy.streamhub-";
+    if (app.substr(0, prefix.size()) != prefix) return false;
+    const auto id = app.substr(prefix.size());
+    if (id.size() > 48 || id.substr(0, 7) != "custom-") return false;
+    bool word = false;
+    for (char c : id.substr(7)) {
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) word = true;
+        else if (word && c == '-') word = false;
+        else return false;
+    }
+    return word;
+}
 
 struct Media {
     std::string app;
     uint32_t session = 0;
     std::optional<uint32_t> controls;
+    std::string webPeer{}; // Private to this receiver, never sent to a controller.
+
+    bool matchesWeb(const std::string &focused) const {
+        return app == focused && (!isCustomWeb(focused) || (controls && !webPeer.empty()));
+    }
 };
 
 bool isNative(const std::string &app);

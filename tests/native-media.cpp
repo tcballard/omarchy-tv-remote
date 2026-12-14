@@ -16,7 +16,7 @@ bool isNative(const std::string &app) {
     return app == "streamhub" || app == "org.omarchy.streamhub-youtube";
 }
 bool isWeb(const std::string &app) {
-    return app == "streamhub-wpe" || app == "org.omarchy.streamhub-iplayer";
+    return app == "streamhub-wpe" || app == "org.omarchy.streamhub-iplayer" || isCustomWeb(app);
 }
 } // namespace tvremote
 
@@ -29,22 +29,25 @@ constexpr auto browser = "org.omarchy.StreamHub.Web";
 constexpr auto webPath = "/org/omarchy/StreamHub/Web";
 constexpr auto youtube = "org.omarchy.streamhub-youtube";
 constexpr auto iplayer = "org.omarchy.streamhub-iplayer";
+constexpr auto custom = "org.omarchy.streamhub-custom-test-7";
 constexpr auto draft = "Café 🎥 & '%'";
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "media test failed at line %d\n", __LINE__); std::_Exit(1); } } while (false)
 
 struct Fixture {
     std::mutex lock;
-    std::string scenario, sender;
+    std::string scenario, sender, webId = iplayer;
     uint32_t session = 0, mask = 0;
     int play = 0, edits = 0, texts = 0;
     std::vector<gint64> seeks;
     std::vector<bool> appliedWithoutReply;
 
-    void set(const std::string &mode, uint32_t generation = 0, uint32_t flags = 0) {
+    void set(const std::string &mode, uint32_t generation = 0, uint32_t flags = 0,
+             const std::string &id = iplayer) {
         std::lock_guard guard(lock);
         scenario = mode;
         session = generation;
         mask = flags;
+        webId = id;
     }
 
     GVariant *fields(bool web) const {
@@ -54,7 +57,7 @@ struct Fixture {
             if (web && scenario != "no-id")
                 g_variant_builder_add(&dict, "{sv}", "AppId",
                     scenario == "bad-id" ? g_variant_new_boolean(true) :
-                    g_variant_new_string(scenario == "mismatch" ? "streamhub-wpe" : iplayer));
+                    g_variant_new_string(scenario == "mismatch" ? "streamhub-wpe" : webId.c_str()));
             if (scenario != "old-web")
                 g_variant_builder_add(&dict, "{sv}", "SearchSession",
                     scenario == "bad-session" ? g_variant_new_int32(1) : g_variant_new_uint32(session));
@@ -92,6 +95,16 @@ struct Fixture {
             g_variant_get(args, "(&s)", &name);
             CHECK((path == webPath && g_str_equal(name, browser)) ||
                   (path == hubPath && g_str_equal(name, interface)));
+            if (path == webPath && self.webId == custom) {
+                CHECK(g_strcmp0(g_dbus_message_get_destination(call),
+                                g_dbus_connection_get_unique_name(connection)) == 0);
+                // The daemon processes this ReleaseName before the otherwise
+                // valid GetAll reply on the same ordered connection.
+                if (self.scenario == "drop-name")
+                    g_dbus_connection_call(connection, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                        "org.freedesktop.DBus", "ReleaseName", g_variant_new("(s)", browser),
+                        nullptr, G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, nullptr, nullptr, nullptr);
+            }
             if (self.scenario == "silent") return nullptr;
             if (self.scenario == "legacy") failure = "org.freedesktop.DBus.Error.UnknownInterface";
             else if (self.scenario == "refused") failure = "org.freedesktop.DBus.Error.AccessDenied";
@@ -191,6 +204,7 @@ int main() {
     const auto filter = g_dbus_connection_add_filter(service, &Fixture::receive, &fixture, nullptr);
     check("firefox", "firefox", 0, std::nullopt);
     check(iplayer, iplayer, 0, std::nullopt);
+    check(custom, "", 0, 0);
     check(youtube, "", 0, 0);
     name(service, hub, true);
     name(service, browser, true);
@@ -286,7 +300,28 @@ int main() {
     CHECK(!searchText(42, draft, true));
     CHECK(edit(42, false)); // Dismiss only the original editor.
     name(replacement, hub, false);
-    name(service, browser, false);
+    for (auto scenario : {"old-web", "no-mask", "bad-session", "bad-id", "duplicate", "mismatch",
+                          "refused", "legacy", "silent"}) {
+        fixture.set(scenario, 17, 39, custom);
+        check(custom, "", 0, 0);
+    }
+    fixture.set("current", 17, 39, custom);
+    check("org.omarchy.streamhub-custom-test-8", "", 0, 0);
+    const auto first = snapshot(custom);
+    CHECK(first.matchesWeb(custom) && first.controls == 39 && first.session == 17);
+    fixture.set("current", 0, 0, custom);
+    const auto manual = snapshot(custom);
+    CHECK(manual.matchesWeb(custom) && manual.webPeer == first.webPeer && !manual.session);
+    fixture.set("drop-name", 17, 39, custom);
+    check(custom, "", 0, 0);
+    const auto newFilter = g_dbus_connection_add_filter(replacement, &Fixture::receive, &fixture, nullptr);
+    name(replacement, browser, true);
+    fixture.set("current", 17, 39, custom);
+    const auto second = snapshot(custom);
+    CHECK(second.matchesWeb(custom) && second.webPeer != first.webPeer && second.session == first.session);
+    name(replacement, browser, false);
+    g_dbus_connection_remove_filter(replacement, newFilter);
+    check(custom, "", 0, 0);
     check(iplayer, iplayer, 0, std::nullopt);
     g_dbus_connection_remove_filter(service, filter);
     {
