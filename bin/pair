@@ -21,8 +21,9 @@ RECEIVER = Path(__file__).resolve().parents[1]/'libexec/aarch64/receive'
 PREVIOUS_RECEIVERS = {
     '16e16e3ba00349fed81755299a002f105e27efe7c41507b324b4f25a49319ad8',  # 0.7.0
     '0b05fb1cce9458574d0ca6fc18927c1049ec1ccccf485bc94ef99f3fd924f92f',  # 0.8.0
+    '5b859a6a6b0c48d370497035da1234d8f1ca5c10f6f4c61f3318ade87a9a980d',  # 0.8.1
 }
-RECEIVER_DIGEST = '5b859a6a6b0c48d370497035da1234d8f1ca5c10f6f4c61f3318ade87a9a980d'
+RECEIVER_DIGEST = '88125b4990bb1d6c06ff1c8495f033a5e88a5cd06759e49e32f79d65ed2d631b'
 TV_KEY = Path('/etc/ssh/ssh_host_ed25519_key.pub')
 TAG = b' omarchy-tv-navigation-v1'
 COMMAND = b'~/.config/omarchy-tv-remote/receive'

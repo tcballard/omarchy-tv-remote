@@ -41,13 +41,20 @@ Item {
   onLinkStateChanged: {
     if (linkState !== "UNPAIRED" && (setupState || pairError)) cancelPair()
     if (linkState !== "CONNECTING") opening.stop()
-    if (linkState === "READY") { everReady=true; retries=0 }
+    if (linkState === "READY") everReady=true
     else { keyboardToken=""; keyboardMode=""; activeContext="Home"; playbackControls=-1; sound="None"; tvColors=[] }
+  }
+  // A peer can send READY and immediately exit. Only a continuous
+  // connection earns a new retry budget. A drop stops this timer.
+  Timer {
+    interval: 5000
+    running: root.shown && root.linkState==="READY" && root.retries>0
+    onTriggered: root.retries=0
   }
   Timer {
     id: retry
     interval: Math.min(5000,250*Math.pow(2,root.retries-1))
-    onTriggered: if (root.shown && root.linkState==="OFFLINE") root.connectTV()
+    onTriggered: if (root.shown && root.linkState==="OFFLINE") root.connectTV(true)
   }
   // The bridge has its own nine-second connection deadline. Also recover
   // if launching the client failed before it could write a status line.
@@ -210,9 +217,10 @@ Item {
     link.stdinEnabled = false
     if (closing) stopDelay.restart()
   }
-  function connectTV() {
+  function connectTV(retrying = false) {
     if (locked || !shown || closing || link.running || setupState) return
     retry.stop()
+    if (!retrying) retries=0
     stopDelay.stop()
     linkState = "CONNECTING"
     opening.restart()
@@ -227,7 +235,7 @@ Item {
   IpcHandler {
     target: "tvremote"
     // Read the version from the loaded service, even if its manifest has just changed.
-    function runtimeVersion(): string { return "0.8.1" }
+    function runtimeVersion(): string { return "0.8.2" }
     function status(): string { return root.statusRemote() }
     function toggle(): string { return root.toggleRemote() }
     function open(): string { return root.openRemote() }

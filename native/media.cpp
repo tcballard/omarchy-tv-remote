@@ -221,6 +221,7 @@ bool edit(uint32_t session, bool active) {
     if (!lock || !request.bus) return false;
     if (!active && (session != editSession || request.bus != editBus.lock())) return false;
     const auto owner = active ? request.owner() : editOwner;
+    if (active && disconnected()) return false;
     editSession = 0;
     if (owner.empty()) return false;
     g_autoptr(GVariant) reply = request.call(owner.c_str(), hubPath, hubInterface, "RemoteEditing",
@@ -248,7 +249,7 @@ bool searchText(uint32_t session, const std::string &value, bool submit) {
     Request request(nativeMs);
     std::unique_lock lock(editorMutex, request.end);
     if (!lock || !request.bus || session != editSession || request.bus != editBus.lock() ||
-        request.owner() != editOwner) return false;
+        request.owner() != editOwner || disconnected()) return false;
     g_autoptr(GVariant) reply = request.call(editOwner.c_str(), hubPath, hubInterface, "SearchText",
         g_variant_new("(usb)", session, value.c_str(), submit), "(b)");
     if (!accepted(reply)) return false;
@@ -261,7 +262,7 @@ void control(const std::string &action, uint32_t controls) {
     const bool play = action == "Play";
     if (!play && (!(controls & seekBit) || (action != "Rewind" && action != "Forward"))) return;
     Request request(nativeMs);
-    if (!request.bus) return;
+    if (!request.bus || disconnected()) return;
     const gint64 offset = action == "Rewind" ? -10000000 : 10000000;
     // A null callback requests no reply from GDBus. The next state sample
     // reports what the player actually did. Never retry a toggle or seek.

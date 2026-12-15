@@ -52,7 +52,10 @@ struct Status {
     bool holdAudio = false;
     unsigned audioReads = 0;
     bool holdControl = false, controlStarted = false;
+    unsigned holdLookupAt = 0;
+    bool waitingForLookup = false;
 };
+thread_local bool inputThread = false;
 std::mutex lock;
 std::condition_variable changed;
 Status state;
@@ -131,7 +134,10 @@ public:
         CHECK(oldIn >= 0 && oldOut >= 0);
         CHECK(dup2(input.fd[0], STDIN_FILENO) == STDIN_FILENO);
         CHECK(dup2(output.fd[1], STDOUT_FILENO) == STDOUT_FILENO);
-        worker = std::thread([this, extended] { result = serve(events.fd[1], runtime, palette, extended); });
+        worker = std::thread([this, extended] {
+            inputThread = true;
+            result = serve(events.fd[1], runtime, palette, extended);
+        });
         expect(extended ? "Ready v2" : "Ready");
     }
     ~Session() { if (worker.joinable()) finish(); }
@@ -208,14 +214,23 @@ extern "C" ssize_t __wrap_getrandom(void *buffer, size_t count, unsigned flags) 
 }
 
 namespace tvremote {
+static void blockLookup(std::unique_lock<std::mutex> &guard) {
+    if (inputThread && state.holdLookupAt && --state.holdLookupAt == 0) {
+        state.waitingForLookup = true;
+        changed.notify_all();
+        CHECK(changed.wait_for(guard, 3s, [] { return !state.waitingForLookup; }));
+    }
+}
 std::string unlockedApp(const std::string &path) {
     CHECK(path == runtime);
-    std::lock_guard guard(lock);
+    std::unique_lock guard(lock);
+    blockLookup(guard);
     return state.app;
 }
 bool pinSession(const std::string &path) {
     CHECK(path == runtime);
-    std::lock_guard guard(lock);
+    std::unique_lock guard(lock);
+    blockLookup(guard);
     return state.locked;
 }
 Media snapshot(const std::string &app) {
@@ -228,7 +243,8 @@ Media snapshot(const std::string &app) {
     return {inactive ? "" : app, state.session, state.controls, state.webPeer};
 }
 bool edit(uint32_t session, bool active) {
-    std::lock_guard guard(lock);
+    std::unique_lock guard(lock);
+    if (!active) blockLookup(guard);
     calls.push_back(std::string(active ? "edit " : "close ") + std::to_string(session));
     return state.allowEdit && state.session == session;
 }
@@ -362,6 +378,49 @@ void disconnectedBatch() {
         s.finish(); // no late taps, replies or pending text
         CHECK(typed.empty());
         CHECK(calls == std::vector<std::string>({"edit 19", "Play 3", "close 19"}));
+    }
+}
+
+void disconnectedDuringLookup() {
+    using Loss = Session::Loss;
+    for (auto how : {Loss::Input, Loss::HalfClose, Loss::Output}) {
+        for (std::string verb : {"Play", "Info", "Text", "Edit", "Dismiss", "Web", "Pin"}) {
+            const bool pin = verb == "Pin", web = verb == "Web";
+            if (pin) {
+                setup("disconnect during keypad lookup", "");
+                state.locked = true;
+            } else if (web) {
+                setup("disconnect during masked web input", custom, 19, 35);
+                state.webPeer = "one";
+            } else setup("disconnect during final focus check", youtube, 19, 3);
+            Session s(true, how == Loss::HalfClose);
+            s.expect(pin ? "State Home None" : web ? "State Browser None 35" : "State Video None 3");
+            const auto token = s.grant(pin ? " pin" : web ? " masked" : " search");
+            const std::string edit = "Edit " + token + "\n";
+            const bool nativeEdit = verb == "Text" || verb == "Dismiss";
+            if (nativeEdit || web) {
+                s.send(edit);
+                s.barrier();
+            }
+            {
+                std::unique_lock guard(lock);
+                // Media controls and masked web input recheck focus after
+                // the media lookup. Pause the last lookup or edit release.
+                state.holdLookupAt = (web || verb == "Play" || verb == "Info") ? 2 : 1;
+                if (pin) s.send("Text " + token + " 0 246810\n");
+                else if (web || verb == "Text") s.send("Text " + token + " 1 stale\n");
+                else if (verb == "Edit" || verb == "Dismiss") s.send(verb + " " + token + "\n");
+                else s.send(verb + "\n");
+                CHECK(changed.wait_for(guard, 2s, [] { return state.waitingForLookup; }));
+                s.disconnect(how);
+                state.waitingForLookup = false;
+                changed.notify_all();
+            }
+            s.finish();
+            CHECK(typed.empty());
+            if (nativeEdit) CHECK(calls == std::vector<std::string>({"edit 19", "close 19"}));
+            else CHECK(calls.empty());
+        }
     }
 }
 
@@ -782,6 +841,7 @@ int main() {
     boundaries();
     navigation();
     disconnectedBatch();
+    disconnectedDuringLookup();
     frameLimits();
     actions();
     states();

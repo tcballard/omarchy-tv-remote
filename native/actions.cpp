@@ -115,6 +115,11 @@ bool dispatch(int fd, const std::string &runtime, std::string_view name) {
         // Even a legacy PlaybackStatus lookup can span a focus change.
         // Never deliver its J/L/S shortcuts to the replacement window.
         if ((media.controls && !(*media.controls & 1)) || unlockedApp(runtime) != focused) return true;
+    }
+    // A focus or capability lookup can outlive the controller connection.
+    // Recheck at delivery time. Directional taps above have no blocking lookup.
+    if (disconnected()) return true;
+    if (isNative(focused)) {
         if (media.controls && (name == "Play" || name == "Rewind" || name == "Forward")) {
             control(std::string(name), *media.controls);
             return true;

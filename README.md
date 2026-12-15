@@ -62,6 +62,8 @@ omarchy-shell tvremote close
 
 Closing or locking the controller closes its connection. Playback runs on the TV.
 
-The 0.8.1 receiver recognizes StreamHub custom web apps. Browser controls follow the foreground window. Keyboard requests require a matching Web session and expire when the owner or the focused app changes. Existing native receivers have a [separate, reversible update](docs/maintenance.md#custom-streamhub-apps).
+Version 0.8.2 limits automatic retries when a connection keeps dropping. Reopening the panel or staying connected for five seconds restores the retry budget. The receiver checks the connection again after waiting for the foreground app or media controls, so a lost connection cancels pending input.
+
+The receiver recognizes StreamHub custom web apps. Browser controls follow the foreground window. Keyboard requests require a matching Web session and expire when the owner or the focused app changes. Existing native receivers have a [separate, reversible update](docs/maintenance.md#custom-streamhub-apps).
 
 [Maintenance and rollback](docs/maintenance.md) · [Build and verification](docs/testing.md)

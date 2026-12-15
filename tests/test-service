@@ -262,16 +262,107 @@ ShellRoot {
 QML
   expected='open\ninit\ninit\ninit\ninit\nopen\ninit\nrejected\ninit\npinned\nopen\nclosed\n'
 fi
-if ! "${private[@]}" timeout -k 2 24 dbus-run-session --config-file="$work/bus.conf" -- \
-  "${runner[@]}" -p "$work/config" --no-color >"$work/log" 2>&1 ||
-   ! diff -u <(printf '%b' "$expected") "$work/events"; then
-  tail -25 "$work/log"
-  exit 1
-fi
-if grep -qE 'ssh-ed25519|omarchy-tv-v1' "$work/log"; then echo 'Unexpected pairing details in shell log' >&2; exit 1; fi
-if grep -E 'Binding loop|ReferenceError|TypeError|Cannot assign|is not a type|Service failed' "$work/log"; then exit 1; fi
+run_service() {
+  if ! "${private[@]}" timeout -k 2 30 dbus-run-session --config-file="$work/bus.conf" -- \
+    "${runner[@]}" -p "$work/config" --no-color >"$work/log" 2>&1 ||
+     ! diff -u <(printf '%b' "$expected") "$work/events"; then
+    tail -25 "$work/log"
+    exit 1
+  fi
+  if grep -qE 'ssh-ed25519|omarchy-tv-v1' "$work/log"; then echo 'Unexpected pairing details in shell log' >&2; exit 1; fi
+  if grep -E 'Binding loop|ReferenceError|TypeError|Cannot assign|is not a type|Service failed' "$work/log"; then exit 1; fi
+}
+run_service
 if [[ ${1:-} == --pair ]]; then
   echo "Guided pairing passed request, rejection, cancel, lock, stdin pinning and reconnect on $seat_size"
   exit 0
 fi
 echo "Shell service passed toggle, filtering, lock, immediate reopen and close on $seat_size"
+if [[ ${1:-} != --native ]]; then exit 0; fi
+
+# A failing receiver can complete the handshake on every launch. Exercise
+# the real backoff and the native test bridge, with no live SSH fallback.
+: > "$work/events"
+cat >"$work/home/ssh" <<'FAKE'
+#!/bin/bash
+set -eu
+events="$HOME/../events"
+attempt=1
+while read -r event; do
+  if [[ $event == open ]]; then ((++attempt)); fi
+done < "$events"
+printf 'open\n' >> "$events"
+printf 'Ready v2\nState Home None\n'
+if ((attempt <= 7)); then /usr/bin/sleep .035; exit 1; fi
+while IFS= read -r frame; do
+  case "$attempt:$frame" in
+    8:Up) printf 'Up\n' >> "$events"; exit 1 ;;
+    9:Down) printf 'Down\n' >> "$events" ;;
+    *) printf 'unexpected\n' >> "$events"; exit 1 ;;
+  esac
+done
+printf 'closed\n' >> "$events"
+FAKE
+cat >"$work/config/shell.qml" <<'QML'
+import QtQuick
+import Quickshell
+ShellRoot {
+  id: demo
+  property bool sessionLocked: false
+  property bool reopened: false
+  property int attempts: 0
+  function verify(condition) {
+    if (!condition) {
+      console.error("Service failed at launch", attempts, service.statusRemote(), service.retries)
+      Qt.exit(1)
+    }
+  }
+  Service {
+    id: service
+    shell: demo
+    onLinkStateChanged: {
+      if (linkState === "READY") {
+        const n = ++demo.attempts
+        demo.verify(n <= 6 ? retries === n - 1 : demo.reopened && n <= 9)
+        if (n === 7) demo.verify(retries === 0)
+        if (n === 8) { demo.verify(retries === 1); stable.start() }
+        if (n === 9) { demo.verify(retries === 1); sendKey("Down"); done.start() }
+      } else if (linkState === "OFFLINE") {
+        sendKey("Select") // Must never be replayed.
+        if (demo.attempts === 6) quiet.start()
+      }
+    }
+  }
+  Component.onCompleted: service.openRemote()
+  Timer {
+    id: quiet
+    interval: 5300 // Longer than the maximum backoff.
+    onTriggered: {
+      demo.verify(demo.attempts === 6 && service.retries === 5 && service.statusRemote() === "OFFLINE")
+      demo.reopened = true
+      service.closeRemote()
+      service.openRemote()
+    }
+  }
+  Timer {
+    id: stable
+    interval: 5300
+    onTriggered: {
+      demo.verify(service.retries === 0 && service.statusRemote() === "READY")
+      service.sendKey("Up") // The stable peer drops, then reconnects normally.
+    }
+  }
+  Timer {
+    id: done
+    interval: 150
+    repeat: true
+    onTriggered: {
+      if (service.shown) service.closeRemote()
+      else if (!service.closing) Qt.quit()
+    }
+  }
+}
+QML
+expected='open\nopen\nopen\nopen\nopen\nopen\nopen\nopen\nUp\nopen\nDown\nclosed\n'
+run_service
+echo "Shell service passed bounded retries, explicit reopen and recovery after a stable session"

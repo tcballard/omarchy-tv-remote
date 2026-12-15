@@ -16,24 +16,24 @@
 #include <thread>
 
 namespace tvremote {
-namespace {
-
-using Clock = std::chrono::steady_clock;
-using namespace std::chrono_literals;
-constexpr const char *pinTarget = "@lock";
-constexpr size_t maxFrame = 2400;
 
 // A broken pipe reports HUP on its reader or ERR on its writer. SSH can
 // also use a stream socket and shut down only its sending half. In either
 // case unread bytes belong to the old connection, even when POLLIN is set.
-constexpr short transportLoss = POLLHUP | POLLRDHUP | POLLERR | POLLNVAL;
-
 bool disconnected() {
     pollfd endpoints[]{{STDIN_FILENO, POLLRDHUP, 0}, {STDOUT_FILENO, 0, 0}};
     int rc;
     do rc = poll(endpoints, 2, 0); while (rc < 0 && errno == EINTR);
     return rc != 0; // only hangup and error events were requested
 }
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+constexpr const char *pinTarget = "@lock";
+constexpr size_t maxFrame = 2400;
+constexpr short transportLoss = POLLHUP | POLLRDHUP | POLLERR | POLLNVAL;
 
 bool line(std::string text) {
     text += '\n';
@@ -189,7 +189,7 @@ class Editor {
         suppressed = editing = false;
     }
     void hideKeyboard() {
-        if (editing && !isNative(target) && keyboard.visible() && focused()) {
+        if (editing && !isNative(target) && keyboard.visible() && focused() && !disconnected()) {
             utility({"omarchy-keyboard", "hide"});
             suppressed = true;
         }
@@ -202,13 +202,13 @@ class Editor {
         if (target == pinTarget) {
             // Only the secure numeric keypad, never a general Return key.
             return text->size() == 6 && text->find_first_not_of("0123456789") == text->npos &&
-                   pinSession(runtime) && sendText(*text, false, true);
+                   pinSession(runtime) && !disconnected() && sendText(*text, false, true);
         }
         if (!focused()) return false;
         const bool submit = frame[0] == '1';
-        if (isNative(target)) return editing && session && searchText(session, *text, submit);
+        if (isNative(target)) return editing && session && !disconnected() && searchText(session, *text, submit);
         if (!eligible(target) || (isWeb(target) && ((!editing && reported) || !stillWeb()))) return false;
-        return sendText(*text, submit, false);
+        return !disconnected() && sendText(*text, submit, false);
     }
 
 public:
@@ -258,16 +258,19 @@ public:
             // A late command must never consume a newly issued grant.
             if (token.empty() || frame.substr(0, cut) != token) return line("Rejected");
             bool success = cut != frame.npos && insert(frame.substr(cut + 1));
+            // Keep an interrupted edit for teardown. Do not send a delayed
+            // rejection or consume the grant on behalf of a departed peer.
+            if (!success && disconnected()) return true;
             if (!success) stopEdit(true);
             suppressed = editing = false;
             dismissed = target;
             token.clear();
             refresh = true;
-            return line(success ? "Typed" : "Rejected") && line("Keyboard off");
+            return disconnected() || (line(success ? "Typed" : "Rejected") && line("Keyboard off"));
         }
         if (token.empty() || frame != token) return true;
         if (verb == "Edit") {
-            if (target != pinTarget && focused()) {
+            if (target != pinTarget && focused() && !disconnected()) {
                 if (isWeb(target)) editing = stillWeb();
                 else editing = !isNative(target) || edit(session, true);
                 hideKeyboard();
@@ -279,7 +282,7 @@ public:
             // and manual browser input. A late Text cannot reuse the grant.
             token.clear();
             refresh = true;
-            return line("Keyboard off");
+            return disconnected() || line("Keyboard off");
         }
         return true;
     }

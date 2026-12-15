@@ -40,6 +40,9 @@ bool isWeb(const std::string &app);
 std::string utility(std::initializer_list<const char *> argv);
 std::string unlockedApp(const std::string &runtime);
 bool pinSession(const std::string &runtime);
+// Recheck the controller after blocking work, before delivering input.
+// Cleanup of an existing editor must still work after a disconnect.
+bool disconnected();
 std::string audio();
 Media snapshot(const std::string &app);
 bool edit(uint32_t session, bool active);

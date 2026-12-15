@@ -12,6 +12,9 @@
 #include <vector>
 
 namespace tvremote {
+thread_local bool linkLost = false;
+bool disconnected() { return linkLost; }
+
 bool isNative(const std::string &app) {
     return app == "streamhub" || app == "org.omarchy.streamhub-youtube";
 }
@@ -261,7 +264,14 @@ int main() {
     CHECK(!searchText(42, std::string(193, 'x'), false));
     CHECK(searchText(42, draft, true));
     CHECK(!searchText(42, draft, true));
-    CHECK(edit(42, true) && edit(42, false));
+    CHECK(edit(42, true));
+    linkLost = true;
+    control("Play", 33);
+    control("Forward", 3);
+    CHECK(!edit(42, true));
+    CHECK(!searchText(42, draft, true));
+    CHECK(edit(42, false)); // Cleanup still targets the original grant.
+    linkLost = false;
     CHECK(!searchText(42, draft, true));
     probe.join();
     fixture.set("no-ack-controls", 42, 3);

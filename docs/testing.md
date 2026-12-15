@@ -37,4 +37,6 @@ The Qt tests use Qt 6 Quick, Qt Test, the SVG plugin, a monospace font, Python 3
 
 The install tests stage the **Git index**. Run them in a clean checkout or stage the changes being tested. The optional second argument is a new path for a screenshot. To check a trusted Omarchy A shell source tree containing `bin/omarchy-shell` and `shell/shell.qml`, set `TVREMOTE_TEST_SHELL` to its absolute root before running `tests/test-install --pair`. This exercises the alternative Git install path.
 
+The native tests interrupt playback commands, masked input, PIN entry and search while a foreground lookup is pending. They cover a broken input pipe, a socket half-close and a lost reply channel. The service test checks the retry limit with a peer that announces readiness and immediately exits. It checks explicit reopen, a five-second stable connection and rejection of offline taps.
+
 A pipe replaces Linux input in receiver tests. QEMU verifies ARM execution and protocol behavior. Physical touch, Wi-Fi, Bluetooth, actual TV input permissions, hardware timing and video playback need separate tests on the devices.

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.tcballard.tvremote",
   "name": "Omarchy TV Remote",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "author": "Tom Ballard",
   "description": "Navigate, type and control playback on a paired TV over a private network.",
   "kinds": ["service", "bar-widget"],
